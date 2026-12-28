@@ -373,6 +373,7 @@ private:
 
     PersistenceManager* monitorPersistence = nullptr;
     atomic<long long>*  monitorPrimarySeq  = nullptr;
+    mutex*              monitorWriteMtx    = nullptr;
     atomic<bool>        monitorRunning{false};
     thread              monitorThread;
 
@@ -450,9 +451,24 @@ private:
             cout << "[Replication] Backup :" << port << " is up to date.\n";
         }
 
-        // Compare against the primary's latest committed sequence,
-        // not a stale snapshot — writes may have landed while we
-        // were replaying.
+        // Writes may have landed while we were replaying above.
+        // Finish under the primary's write lock: no new write can
+        // start, so the sequence stops moving and the last few
+        // entries can be sent until the backup really is level.
+        // Without this, a busy primary could stay ahead forever.
+        unique_lock<mutex> writeLock;
+        if (monitorWriteMtx) writeLock = unique_lock<mutex>(*monitorWriteMtx);
+        long long again = 0;
+        if (queryBackupSeq(host, port, again)) {
+            newLastSeq = again;
+            if (again < currentSeq.load()) {
+                for (auto& [seq, cmd] : persistence.readFrom(again)) {
+                    ReplicationResult r = sendSeqWrite(host, port, seq, cmd);
+                    if (r != ReplicationResult::SUCCESS) break;
+                    newLastSeq = seq;
+                }
+            }
+        }
         long long primarySeq = currentSeq.load();
 
         lock_guard<mutex> lock(backupMtx);
@@ -608,9 +624,11 @@ public:
     // Starts the background Health Monitor. Must be called once,
     // after the primary's sequence counter and WAL are available.
     void startHealthMonitor(PersistenceManager& persistence,
-                             atomic<long long>& primarySeq) {
+                             atomic<long long>& primarySeq,
+                             mutex* writeMtx = nullptr) {
         monitorPersistence = &persistence;
         monitorPrimarySeq  = &primarySeq;
+        monitorWriteMtx    = writeMtx;
         monitorRunning.store(true);
         monitorThread = thread([this] { healthMonitorLoop(); });
     }
@@ -632,6 +650,7 @@ private:
     PersistenceManager&    persistence;
     ReplicationManager&    replication;
     atomic<long long>      seq;   // monotonically increasing write counter
+    mutex                  writeMtx;
 
     string handleCommand(const string& raw) {
         istringstream iss(raw);
@@ -674,6 +693,11 @@ private:
         // ── Write commands (replicated + persisted) ───────
         if (cmd == "SET") {
             if (tokens.size() < 3) return "ERROR: SET needs key and value\n";
+            // One write at a time: taking the number, replicating,
+            // memory and the log must not interleave with another
+            // write, or backups see writes out of order and the
+            // log itself is written out of order.
+            lock_guard<mutex> writeLock(writeMtx);
             long long s = ++seq;
             string writeCmd = "SET " + tokens[1] + " " + tokens[2];
 
@@ -691,6 +715,7 @@ private:
 
         if (cmd == "DEL") {
             if (tokens.size() < 2) return "ERROR: DEL needs key\n";
+            lock_guard<mutex> writeLock(writeMtx);
             long long s = ++seq;
             string writeCmd = "DEL " + tokens[1];
 
@@ -748,6 +773,7 @@ public:
     // Exposes the live write counter so ReplicationManager's Health
     // Monitor can compare a recovering backup's lastSeq against it.
     atomic<long long>& sequenceRef() { return seq; }
+    mutex& writeMutexRef() { return writeMtx; }
 
     void start() {
 #ifdef _WIN32
@@ -843,7 +869,8 @@ int main(int argc, char* argv[]) {
 
     // Start the background Health Monitor now that both the WAL
     // and the live sequence counter exist.
-    replication.startHealthMonitor(persistence, server.sequenceRef());
+    replication.startHealthMonitor(persistence, server.sequenceRef(),
+                                   &server.writeMutexRef());
 
     server.start();
 

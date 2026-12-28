@@ -195,6 +195,7 @@ private:
     LRUStorageEngine&   engine;
     PersistenceManager& persistence;
     atomic<long long>   lastSeq;
+    mutex               applyMtx;
 
     string applyCommand(const string& raw) {
         istringstream iss(raw);
@@ -221,6 +222,10 @@ private:
         // SEQWRITE <seq> <cmd> <key> [value]
         // Primary forwards writes with sequence number
         if (cmd == "SEQWRITE") {
+            // Checking lastSeq and applying the write must be one
+            // step. Two SEQWRITEs at once could both pass the
+            // check and then apply out of order.
+            lock_guard<mutex> applyLock(applyMtx);
             // tokens[1] = seq number, rest = actual command
             long long seq = 0;
             try { seq = stoll(tokens[1]); } catch(...) { return "ERROR: bad seq\n"; }
