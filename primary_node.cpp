@@ -16,7 +16,7 @@
  *     Usage: STATUS
  *
  *  3. KEYS command
- *     Returns all keys currently in the LRU store.
+ *     Returns all keys currently stored.
  *     Usage: KEYS
  *
  *  4. Backup catch-up on reconnect
@@ -135,44 +135,39 @@ static bool sendAll(socket_t sock, const string& data) {
 }
 
 // ============================================================
-//  LRUStorageEngine
-//  Added: keys() method for KEYS command
+//  StorageEngine
+//  A plain key-value store. It used to be an LRU cache of 50
+//  keys, which silently dropped data: key 51 removed an old
+//  key, and because GET changed the order only on the server
+//  that was read, the three servers dropped different keys.
+//  A database must not drop data, so there is no eviction
+//  and no capacity. The list only remembers insertion order
+//  for the KEYS command; GET does not change it.
 // ============================================================
-class LRUStorageEngine {
+class StorageEngine {
 private:
-    int capacity;
-    list<string> usageList;
+    list<string> keyOrder;
     unordered_map<string, pair<string, list<string>::iterator>> cacheMap;
     mutex mtx;
 
 public:
-    explicit LRUStorageEngine(int cap) : capacity(cap) {}
-
     void put(const string& key, const string& value) {
         lock_guard<mutex> lock(mtx);
         auto it = cacheMap.find(key);
         if (it != cacheMap.end()) {
-            usageList.erase(it->second.second);
-            usageList.push_front(key);
-            it->second = {value, usageList.begin()};
+            it->second.first = value;
             return;
         }
-        if ((int)cacheMap.size() >= capacity) {
-            cout << "[Eviction] Removing: " << usageList.back() << "\n";
-            cacheMap.erase(usageList.back());
-            usageList.pop_back();
-        }
-        usageList.push_front(key);
-        cacheMap[key] = {value, usageList.begin()};
+        keyOrder.push_back(key);
+        auto orderIt = keyOrder.end();
+        --orderIt;
+        cacheMap[key] = {value, orderIt};
     }
 
     string get(const string& key) {
         lock_guard<mutex> lock(mtx);
         auto it = cacheMap.find(key);
         if (it == cacheMap.end()) return "NOT_FOUND";
-        usageList.erase(it->second.second);
-        usageList.push_front(key);
-        it->second.second = usageList.begin();
         return it->second.first;
     }
 
@@ -180,15 +175,14 @@ public:
         lock_guard<mutex> lock(mtx);
         auto it = cacheMap.find(key);
         if (it == cacheMap.end()) return "NOT_FOUND";
-        usageList.erase(it->second.second);
+        keyOrder.erase(it->second.second);
         cacheMap.erase(it);
         return "OK";
     }
 
-    // NEW: return all keys in MRU order
     vector<string> keys() {
         lock_guard<mutex> lock(mtx);
-        return vector<string>(usageList.begin(), usageList.end());
+        return vector<string>(keyOrder.begin(), keyOrder.end());
     }
 
     int size() {
@@ -215,7 +209,7 @@ public:
     // Returns the highest sequence number found in the log
     // so the primary knows where to continue from.
     //
-    long long replay(LRUStorageEngine& engine) {
+    long long replay(StorageEngine& engine) {
         ifstream in(logPath);
         if (!in.is_open()) {
             cout << "[WAL] No log found — starting fresh.\n";
@@ -737,7 +731,7 @@ class PrimaryServer {
 private:
     int                    port;
     socket_t               serverSocket;
-    LRUStorageEngine&      engine;
+    StorageEngine&      engine;
     PersistenceManager&    persistence;
     ReplicationManager&    replication;
     atomic<long long>      seq;   // monotonically increasing write counter
@@ -873,7 +867,7 @@ private:
     }
 
 public:
-    PrimaryServer(int p, LRUStorageEngine& eng,
+    PrimaryServer(int p, StorageEngine& eng,
                   PersistenceManager& pers, ReplicationManager& repl,
                   long long startSeq, int minHealthy = 1,
                   const string& bindAddr = "127.0.0.1")
@@ -996,7 +990,7 @@ int main(int argc, char* argv[]) {
     }
     string logFile  = "kv_primary_" + to_string(primaryPort) + ".log";
 
-    LRUStorageEngine   engine(50);
+    StorageEngine      engine;
     PersistenceManager persistence(logFile);
     ReplicationManager replication;
 

@@ -112,42 +112,39 @@ static bool sendAll(socket_t sock, const string& data) {
 }
 
 // ============================================================
-//  LRUStorageEngine
+//  StorageEngine
+//  A plain key-value store. It used to be an LRU cache of 50
+//  keys, which silently dropped data: key 51 removed an old
+//  key, and because GET changed the order only on the server
+//  that was read, the three servers dropped different keys.
+//  A database must not drop data, so there is no eviction
+//  and no capacity. The list only remembers insertion order
+//  for the KEYS command; GET does not change it.
 // ============================================================
-class LRUStorageEngine {
+class StorageEngine {
 private:
-    int capacity;
-    list<string> usageList;
+    list<string> keyOrder;
     unordered_map<string, pair<string, list<string>::iterator>> cacheMap;
     mutex mtx;
 
 public:
-    explicit LRUStorageEngine(int cap) : capacity(cap) {}
-
     void put(const string& key, const string& value) {
         lock_guard<mutex> lock(mtx);
         auto it = cacheMap.find(key);
         if (it != cacheMap.end()) {
-            usageList.erase(it->second.second);
-            usageList.push_front(key);
-            it->second = {value, usageList.begin()};
+            it->second.first = value;
             return;
         }
-        if ((int)cacheMap.size() >= capacity) {
-            cacheMap.erase(usageList.back());
-            usageList.pop_back();
-        }
-        usageList.push_front(key);
-        cacheMap[key] = {value, usageList.begin()};
+        keyOrder.push_back(key);
+        auto orderIt = keyOrder.end();
+        --orderIt;
+        cacheMap[key] = {value, orderIt};
     }
 
     string get(const string& key) {
         lock_guard<mutex> lock(mtx);
         auto it = cacheMap.find(key);
         if (it == cacheMap.end()) return "NOT_FOUND";
-        usageList.erase(it->second.second);
-        usageList.push_front(key);
-        it->second.second = usageList.begin();
         return it->second.first;
     }
 
@@ -155,14 +152,19 @@ public:
         lock_guard<mutex> lock(mtx);
         auto it = cacheMap.find(key);
         if (it == cacheMap.end()) return "NOT_FOUND";
-        usageList.erase(it->second.second);
+        keyOrder.erase(it->second.second);
         cacheMap.erase(it);
         return "OK";
     }
 
     vector<string> keys() {
         lock_guard<mutex> lock(mtx);
-        return vector<string>(usageList.begin(), usageList.end());
+        return vector<string>(keyOrder.begin(), keyOrder.end());
+    }
+
+    int size() {
+        lock_guard<mutex> lock(mtx);
+        return (int)cacheMap.size();
     }
 };
 
@@ -177,7 +179,7 @@ private:
 public:
     explicit PersistenceManager(const string& p) : logPath(p) {}
 
-    long long replay(LRUStorageEngine& engine) {
+    long long replay(StorageEngine& engine) {
         ifstream in(logPath);
         if (!in.is_open()) {
             cout << "[WAL] No log — starting fresh.\n";
@@ -247,7 +249,7 @@ class BackupServer {
 private:
     int                 port;
     socket_t            serverSocket;
-    LRUStorageEngine&   engine;
+    StorageEngine&   engine;
     PersistenceManager& persistence;
     atomic<long long>   lastSeq;
     mutex               applyMtx;
@@ -398,7 +400,7 @@ private:
     }
 
 public:
-    BackupServer(int p, LRUStorageEngine& eng,
+    BackupServer(int p, StorageEngine& eng,
                  PersistenceManager& pers, long long startSeq,
                  const string& bindAddr = "127.0.0.1")
         : port(p), engine(eng), persistence(pers),
@@ -492,7 +494,7 @@ int main(int argc, char* argv[]) {
     }
     string logFile = "kv_backup_" + to_string(port) + ".log";
 
-    LRUStorageEngine   engine(50);
+    StorageEngine      engine;
     PersistenceManager persistence(logFile);
 
     long long startSeq = persistence.replay(engine);
