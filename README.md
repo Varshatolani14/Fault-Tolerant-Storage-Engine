@@ -145,4 +145,4 @@ with AI assistance (Muse) under her direction, one reviewed
 step and one commit at a time. The tests, benchmark numbers
 and known limitations above are from real runs, not estimates.
 
-Licence: to be chosen by the author.
+Licence: MIT — see the `LICENSE` file.
