@@ -104,10 +104,10 @@ try {
 Write-Host ""
 Write-Host "--- Test 4: WAL Persistence Check ---" -ForegroundColor White
 
-$walPath = ".\kv_primary.log"
+$walPath = ".\kv_primary_9001.log"
 if (Test-Path $walPath) {
     $lines = Get-Content $walPath
-    Write-Host "PASS: WAL file kv_primary.log exists" -ForegroundColor Green
+    Write-Host "PASS: WAL file kv_primary_9001.log exists" -ForegroundColor Green
     Write-Host "PASS: WAL contains $($lines.Count) entries:" -ForegroundColor Green
     foreach ($line in $lines) {
         Write-Host "  $line" -ForegroundColor DarkGray

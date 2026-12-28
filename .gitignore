@@ -4,3 +4,5 @@ backup_node
 *.log
 __pycache__/
 .pytest_cache/
+build/
+NOTES_FOR_ME.md
