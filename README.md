@@ -139,11 +139,26 @@ fault-tolerant-kv STATUS
 ```
 
 The snap runs the primary and both backups as services that
-start at boot and restart after a crash. It is published on
-the edge channel:
+start at boot and restart after a crash, under strict
+confinement on the `core26` base. Ports default to
+9001/9002/9003 and can be changed with `snap set`; logs live
+in `$SNAP_COMMON/data`, so a refresh or revert does not roll
+the data back. Only the `network` and `network-bind` plugs
+are used.
+
+It is published on the edge channel (revision 1, version
+1.0, amd64):
 [snapcraft.io/fault-tolerant-kv](https://snapcraft.io/fault-tolerant-kv).
-Packaging, ports, where the logs live, and what was tested on
-a real Ubuntu machine are in [docs/snap.md](docs/snap.md).
+The snap was built and tested on a real Ubuntu 26.04 machine
+in GitHub Actions: install, `SET`/`GET`/`STATUS`, killing the
+primary and both backups and watching them restart with data
+intact, stop/start, refresh to a newer build, and revert —
+keys survived all of it. An actual reboot was not tested,
+because the CI machine cannot reboot mid-job; the services
+being enabled at boot is what covers that path.
+
+Packaging details, the full test record, and how to publish
+a new revision are in [docs/snap.md](docs/snap.md).
 
 ## About this code
 
