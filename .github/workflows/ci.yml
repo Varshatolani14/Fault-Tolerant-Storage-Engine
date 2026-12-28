@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [g++, clang++]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pytest
+        run: python3 -m pip install pytest
+      - name: Build with CMake
+        run: |
+          cmake -S . -B build -DCMAKE_CXX_COMPILER=${{ matrix.compiler }}
+          cmake --build build
+      - name: Run tests
+        env:
+          CXX: ${{ matrix.compiler }}
+        run: python3 -m pytest tests -q
+
+  sanitizers:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: address
+            flags: -fsanitize=address,undefined -g
+          - name: thread
+            flags: -fsanitize=thread -g
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pytest
+        run: python3 -m pip install pytest
+      - name: Run tests with ${{ matrix.name }} sanitizer
+        env:
+          CXX: g++
+          CXXFLAGS: ${{ matrix.flags }}
+        run: python3 -m pytest tests -q
