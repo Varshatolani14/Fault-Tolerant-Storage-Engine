@@ -1,0 +1,6 @@
+primary_node
+backup_node
+*.exe
+*.log
+__pycache__/
+.pytest_cache/
