@@ -511,10 +511,30 @@ private:
                 // catchUpBackup() call made by this same thread, so
                 // it is never observed here — treated as a no-op
                 // alongside HEALTHY/INITIALIZING for safety.
-                if (state == ReplicaState::HEALTHY ||
-                    state == ReplicaState::INITIALIZING ||
+                if (state == ReplicaState::INITIALIZING ||
                     state == ReplicaState::RECOVERING) {
-                    continue; // (a) nothing to do
+                    continue;
+                }
+
+                if (state == ReplicaState::HEALTHY) {
+                    // Probe healthy backups too. Otherwise a backup
+                    // that dies stays "HEALTHY" in our table forever
+                    // and the minimum-healthy check below is a lie.
+                    long long backupSeq = 0;
+                    bool reachable = queryBackupSeq(host, port, backupSeq);
+                    lock_guard<mutex> lock(backupMtx);
+                    if (i < backups.size() &&
+                        backups[i].state == ReplicaState::HEALTHY) {
+                        if (reachable) {
+                            backups[i].lastSeq = backupSeq;
+                        } else {
+                            backups[i].state = ReplicaState::UNREACHABLE;
+                            cout << "[HealthMonitor] Backup :" << port
+                                 << " stopped answering"
+                                 << " — UNREACHABLE\n";
+                        }
+                    }
+                    continue;
                 }
 
                 if (state == ReplicaState::UNREACHABLE) {
@@ -621,6 +641,14 @@ public:
 
     int count() const { return (int)backups.size(); }
 
+    int healthyCount() {
+        lock_guard<mutex> lock(backupMtx);
+        int n = 0;
+        for (auto& b : backups)
+            if (b.state == ReplicaState::HEALTHY) ++n;
+        return n;
+    }
+
     // Starts the background Health Monitor. Must be called once,
     // after the primary's sequence counter and WAL are available.
     void startHealthMonitor(PersistenceManager& persistence,
@@ -651,6 +679,7 @@ private:
     ReplicationManager&    replication;
     atomic<long long>      seq;   // monotonically increasing write counter
     mutex                  writeMtx;
+    int                    minHealthyBackups;
 
     string handleCommand(const string& raw) {
         istringstream iss(raw);
@@ -698,17 +727,18 @@ private:
             // write, or backups see writes out of order and the
             // log itself is written out of order.
             lock_guard<mutex> writeLock(writeMtx);
+            if (replication.healthyCount() < minHealthyBackups)
+                return "ERROR: not enough healthy backups\n";
             long long s = ++seq;
             string writeCmd = "SET " + tokens[1] + " " + tokens[2];
 
-            // 1. Replicate first (write-ahead replication)
-            replication.replicateWrite(s, writeCmd);
-
-            // 2. Apply locally
-            engine.put(tokens[1], tokens[2]);
-
-            // 3. Persist with sequence number
+            // Order: log, backups, memory, then OK. The log is
+            // first so a crash after this point can replay the
+            // write; OK is last so we never promise a write that
+            // is not stored anywhere.
             persistence.append(s, "SET", tokens[1], tokens[2]);
+            replication.replicateWrite(s, writeCmd);
+            engine.put(tokens[1], tokens[2]);
 
             return "OK\n";
         }
@@ -716,17 +746,19 @@ private:
         if (cmd == "DEL") {
             if (tokens.size() < 2) return "ERROR: DEL needs key\n";
             lock_guard<mutex> writeLock(writeMtx);
+            if (replication.healthyCount() < minHealthyBackups)
+                return "ERROR: not enough healthy backups\n";
             long long s = ++seq;
             string writeCmd = "DEL " + tokens[1];
 
-            replication.replicateWrite(s, writeCmd);
-
-            string result = engine.del(tokens[1]);
             // Log every sequence number we use, even when there was
             // nothing to delete. Otherwise the primary restarts from
             // a lower number than the backups and reuses a number
             // for a different write, which the backups then ignore.
+            // Same order as SET: log, backups, memory, reply.
             persistence.append(s, "DEL", tokens[1]);
+            replication.replicateWrite(s, writeCmd);
+            string result = engine.del(tokens[1]);
             return result + "\n";
         }
 
@@ -765,10 +797,10 @@ private:
 public:
     PrimaryServer(int p, LRUStorageEngine& eng,
                   PersistenceManager& pers, ReplicationManager& repl,
-                  long long startSeq)
+                  long long startSeq, int minHealthy = 1)
         : port(p), engine(eng), persistence(pers),
           replication(repl), serverSocket(SOCK_INVALID),
-          seq(startSeq) {}
+          seq(startSeq), minHealthyBackups(minHealthy) {}
 
     // Exposes the live write counter so ReplicationManager's Health
     // Monitor can compare a recovering backup's lastSeq against it.
@@ -838,21 +870,33 @@ public:
 int main(int argc, char* argv[]) {
     if (argc < 4) {
         cerr << "Usage: " << argv[0]
-             << " <primaryPort> <backup1Port> <backup2Port>\n";
+             << " <primaryPort> <backup1Port> <backup2Port>"
+             << " [--min-healthy-backups <n>]\n";
         return 1;
     }
 
     int primaryPort = stoi(argv[1]);
     int backupPort1 = stoi(argv[2]);
     int backupPort2 = stoi(argv[3]);
+    int minHealthyBackups = 1;
+    for (int i = 4; i < argc; ++i) {
+        string arg = argv[i];
+        if (arg == "--min-healthy-backups" && i + 1 < argc) {
+            minHealthyBackups = stoi(argv[++i]);
+        } else {
+            cerr << "Unknown option: " << arg << "\n";
+            return 1;
+        }
+    }
     string logFile  = "kv_primary_" + to_string(primaryPort) + ".log";
 
     LRUStorageEngine   engine(50);
     PersistenceManager persistence(logFile);
     ReplicationManager replication;
 
-    replication.addBackup("127.0.0.1", backupPort1);
-    replication.addBackup("127.0.0.1", backupPort2);
+    // Port 0 means "no backup in this slot" (used by benchmarks).
+    if (backupPort1 != 0) replication.addBackup("127.0.0.1", backupPort1);
+    if (backupPort2 != 0) replication.addBackup("127.0.0.1", backupPort2);
 
     // Replay WAL and get last sequence number
     long long startSeq = persistence.replay(engine);
@@ -860,7 +904,7 @@ int main(int argc, char* argv[]) {
     // Constructed early (before any I/O) so checkAndCatchUp() and the
     // Health Monitor can both share the one live sequence counter.
     PrimaryServer server(primaryPort, engine, persistence,
-                         replication, startSeq);
+                         replication, startSeq, minHealthyBackups);
 
     // Check backups and send any missing entries (catch-up)
     cout << "\n[Startup] Checking backups and catching up...\n";
