@@ -168,6 +168,12 @@ public:
         lock_guard<mutex> lock(mtx);
         return (int)cacheMap.size();
     }
+
+    void clear() {
+        lock_guard<mutex> lock(mtx);
+        keyOrder.clear();
+        cacheMap.clear();
+    }
 };
 
 // ============================================================
@@ -206,11 +212,29 @@ static string crcHex(const string& data) {
     return buf;
 }
 
+// Running hash of the whole log, FNV-1a 64-bit. Each entry is
+// mixed into the hash of all entries before it, so two servers
+// with the same sequence number but different data have
+// different hashes. That is what STATUS compares in step 9:
+// sequence numbers alone cannot see changed data.
+static const unsigned long long HASH_START = 14695981039346656037ull;
+static unsigned long long hashEntry(unsigned long long hash,
+                                    const string& entry) {
+    for (unsigned char ch : entry) {
+        hash ^= ch;
+        hash *= 1099511628211ull;
+    }
+    hash ^= (unsigned char)'\n';
+    hash *= 1099511628211ull;
+    return hash;
+}
+
 class PersistenceManager {
 private:
     string logPath;
     bool   fsyncAlways;
-    mutex  fileMtx;
+    mutable mutex fileMtx;
+    unsigned long long logHash = HASH_START;
 
     // Split "entry *crc" and check the CRC. Lines from old logs
     // have no CRC; those are accepted as they are.
@@ -278,6 +302,7 @@ public:
 
         long long maxSeq = 0;
         int count = 0;
+        logHash = HASH_START;
         size_t start = 0;
         while (start < content.size()) {
             size_t newline = content.find('\n', start);
@@ -314,6 +339,7 @@ public:
 
             if (cmd == "SET") engine.put(key, value);
             else engine.del(key);
+            logHash = hashEntry(logHash, entry);
             if (seq > maxSeq) maxSeq = seq;
             ++count;
             start = newline + 1;
@@ -366,6 +392,7 @@ public:
         }
         fwrite(line.c_str(), 1, line.size(), out);
         fflush(out);
+        logHash = hashEntry(logHash, entry);
         if (fsyncAlways) {
 #ifdef _WIN32
             _commit(_fileno(out));
@@ -374,6 +401,40 @@ public:
 #endif
         }
         fclose(out);
+    }
+
+    unsigned long long hash() const {
+        lock_guard<mutex> lock(fileMtx);
+        return logHash;
+    }
+
+    // Hash of only the first uptoSeq entries. This lets the
+    // primary check a backup that is behind: its hash must
+    // match the hash of the same prefix of the primary's log.
+    unsigned long long hashUpTo(long long uptoSeq) {
+        unsigned long long hash = HASH_START;
+        if (uptoSeq <= 0) return hash;
+        ifstream in(logPath);
+        string line;
+        while (getline(in, line)) {
+            string entry;
+            if (!stripCrc(line, entry)) continue;
+            long long seq = 0;
+            string cmd, key, value;
+            if (!parseEntry(entry, seq, cmd, key, value)) continue;
+            if (seq > uptoSeq) break;
+            hash = hashEntry(hash, entry);
+        }
+        return hash;
+    }
+
+    // Forget the whole log. Used when a backup has diverged and
+    // the primary copies all the data to it again from scratch.
+    void clear() {
+        lock_guard<mutex> lock(fileMtx);
+        FILE* out = fopen(logPath.c_str(), "w");
+        if (out) fclose(out);
+        logHash = HASH_START;
     }
 };
 
@@ -409,7 +470,19 @@ private:
 
         // GETSEQ — primary asking for our current sequence
         if (cmd == "GETSEQ") {
-            return "SEQ " + to_string(lastSeq.load()) + "\n";
+            return "SEQ " + to_string(lastSeq.load()) + " " +
+                   to_string(persistence.hash()) + "\n";
+        }
+
+        // RESYNC: the primary found our data does not match its
+        // log (diverged), so forget everything. It then replays
+        // its whole log to us with normal SEQWRITEs.
+        if (cmd == "RESYNC") {
+            lock_guard<mutex> applyLock(applyMtx);
+            engine.clear();
+            persistence.clear();
+            lastSeq.store(0);
+            return "OK\n";
         }
 
         // SEQWRITE <seq> <cmd> <key> [value]
@@ -484,7 +557,9 @@ private:
 
         if (cmd == "STATUS") {
             return "BACKUP port=" + to_string(port) +
-                   " seq=" + to_string(lastSeq.load()) + "\nEND\n";
+                   " seq=" + to_string(lastSeq.load()) +
+                   " hash=" + to_string(persistence.hash()) +
+                   "\nEND\n";
         }
 
         return "ERROR: unrecognised command '" + cmd + "'\n";

@@ -191,6 +191,12 @@ public:
         lock_guard<mutex> lock(mtx);
         return (int)cacheMap.size();
     }
+
+    void clear() {
+        lock_guard<mutex> lock(mtx);
+        keyOrder.clear();
+        cacheMap.clear();
+    }
 };
 
 // ============================================================
@@ -229,11 +235,29 @@ static string crcHex(const string& data) {
     return buf;
 }
 
+// Running hash of the whole log, FNV-1a 64-bit. Each entry is
+// mixed into the hash of all entries before it, so two servers
+// with the same sequence number but different data have
+// different hashes. That is what STATUS compares in step 9:
+// sequence numbers alone cannot see changed data.
+static const unsigned long long HASH_START = 14695981039346656037ull;
+static unsigned long long hashEntry(unsigned long long hash,
+                                    const string& entry) {
+    for (unsigned char ch : entry) {
+        hash ^= ch;
+        hash *= 1099511628211ull;
+    }
+    hash ^= (unsigned char)'\n';
+    hash *= 1099511628211ull;
+    return hash;
+}
+
 class PersistenceManager {
 private:
     string logPath;
     bool   fsyncAlways;
-    mutex  fileMtx;
+    mutable mutex fileMtx;
+    unsigned long long logHash = HASH_START;
 
     // Split "entry *crc" and check the CRC. Lines from old logs
     // have no CRC; those are accepted as they are.
@@ -301,6 +325,7 @@ public:
 
         long long maxSeq = 0;
         int count = 0;
+        logHash = HASH_START;
         size_t start = 0;
         while (start < content.size()) {
             size_t newline = content.find('\n', start);
@@ -337,6 +362,7 @@ public:
 
             if (cmd == "SET") engine.put(key, value);
             else engine.del(key);
+            logHash = hashEntry(logHash, entry);
             if (seq > maxSeq) maxSeq = seq;
             ++count;
             start = newline + 1;
@@ -389,6 +415,7 @@ public:
         }
         fwrite(line.c_str(), 1, line.size(), out);
         fflush(out);
+        logHash = hashEntry(logHash, entry);
         if (fsyncAlways) {
 #ifdef _WIN32
             _commit(_fileno(out));
@@ -397,6 +424,40 @@ public:
 #endif
         }
         fclose(out);
+    }
+
+    unsigned long long hash() const {
+        lock_guard<mutex> lock(fileMtx);
+        return logHash;
+    }
+
+    // Hash of only the first uptoSeq entries. This lets the
+    // primary check a backup that is behind: its hash must
+    // match the hash of the same prefix of the primary's log.
+    unsigned long long hashUpTo(long long uptoSeq) {
+        unsigned long long hash = HASH_START;
+        if (uptoSeq <= 0) return hash;
+        ifstream in(logPath);
+        string line;
+        while (getline(in, line)) {
+            string entry;
+            if (!stripCrc(line, entry)) continue;
+            long long seq = 0;
+            string cmd, key, value;
+            if (!parseEntry(entry, seq, cmd, key, value)) continue;
+            if (seq > uptoSeq) break;
+            hash = hashEntry(hash, entry);
+        }
+        return hash;
+    }
+
+    // Forget the whole log. Used when a backup has diverged and
+    // the primary copies all the data to it again from scratch.
+    void clear() {
+        lock_guard<mutex> lock(fileMtx);
+        FILE* out = fopen(logPath.c_str(), "w");
+        if (out) fclose(out);
+        logHash = HASH_START;
     }
 };
 
@@ -409,7 +470,8 @@ enum class ReplicaState {
     HEALTHY,
     NEEDS_SYNC,
     RECOVERING,
-    UNREACHABLE
+    UNREACHABLE,
+    DIVERGED
 };
 
 static string replicaStateToString(ReplicaState s) {
@@ -419,6 +481,7 @@ static string replicaStateToString(ReplicaState s) {
         case ReplicaState::NEEDS_SYNC:   return "NEEDS_SYNC";
         case ReplicaState::RECOVERING:   return "RECOVERING";
         case ReplicaState::UNREACHABLE:  return "UNREACHABLE";
+        case ReplicaState::DIVERGED:     return "DIVERGED";
     }
     return "UNKNOWN";
 }
@@ -445,6 +508,7 @@ private:
         string       host;
         int          port;
         long long    lastSeq = 0;   // last sequence this backup confirmed
+        unsigned long long hash = HASH_START;
         ReplicaState state   = ReplicaState::INITIALIZING;
     };
 
@@ -530,12 +594,29 @@ private:
     thread              monitorThread;
 
     // GETSEQ round-trip, no BackupInfo/lock involved.
-    bool queryBackupSeq(const string& host, int port, long long& outSeq) {
+    // Reply is "SEQ <number> <log hash>".
+    bool queryBackup(const string& host, int port, long long& outSeq,
+                     unsigned long long& outHash) {
         string resp = sendRaw(host, port, "GETSEQ");
         if (resp.empty() || resp.substr(0, 3) != "SEQ") return false;
-        try { outSeq = stoll(resp.substr(4)); }
-        catch (...) { return false; }
+        istringstream iss(resp.substr(4));
+        long long seq = 0;
+        unsigned long long hash = HASH_START;
+        if (!(iss >> seq)) return false;
+        iss >> hash;
+        outSeq = seq;
+        outHash = hash;
         return true;
+    }
+
+    // A backup has diverged when it is ahead of the primary, or
+    // when its log hash does not match the hash of the same
+    // prefix of the primary's log. Same number, different data.
+    bool isDiverged(PersistenceManager& persistence,
+                    atomic<long long>& currentSeq,
+                    long long backupSeq, unsigned long long backupHash) {
+        if (backupSeq > currentSeq.load()) return true;
+        return backupHash != persistence.hashUpTo(backupSeq);
     }
 
     // Single SEQWRITE round-trip, no BackupInfo/lock involved.
@@ -567,71 +648,111 @@ private:
         }
 
         long long backupSeq = 0;
-        if (!queryBackupSeq(host, port, backupSeq)) {
+        unsigned long long backupHash = HASH_START;
+        if (!queryBackup(host, port, backupSeq, backupHash)) {
             cerr << "[Replication] Backup " << host << ":" << port
                  << " unreachable.\n";
             lock_guard<mutex> lock(backupMtx);
-            if (index < backups.size()) backups[index].state = ReplicaState::UNREACHABLE;
+            if (index < backups.size())
+                backups[index].state = ReplicaState::UNREACHABLE;
             return;
         }
 
-        // Reachable — actively recovering from here on.
+        bool diverged = isDiverged(persistence, currentSeq,
+                                   backupSeq, backupHash);
         {
             lock_guard<mutex> lock(backupMtx);
             if (index >= backups.size()) return;
-            backups[index].state   = ReplicaState::RECOVERING;
+            backups[index].state = diverged ? ReplicaState::DIVERGED
+                                            : ReplicaState::RECOVERING;
             backups[index].lastSeq = backupSeq;
+            backups[index].hash = backupHash;
         }
 
         cout << "[Replication] Backup :" << port
              << " is at seq " << backupSeq
              << " (primary at " << currentSeq.load() << ")\n";
 
-        long long newLastSeq = backupSeq;
+        if (diverged) {
+            // Same numbers, different data (or backup ahead).
+            // There is no safe way to patch that with catch-up
+            // entries, so the backup forgets everything and we
+            // copy the whole log to it again below.
+            cout << "[Replication] Backup :" << port
+                 << " has DIVERGED — resyncing all data\n";
+            string resp = sendRaw(host, port, "RESYNC");
+            if (classifyResponse(resp) != ReplicationResult::SUCCESS) {
+                lock_guard<mutex> lock(backupMtx);
+                if (index < backups.size())
+                    backups[index].state = ReplicaState::NEEDS_SYNC;
+                return;
+            }
+            backupSeq = 0;
+            backupHash = HASH_START;
+        }
+
         if (backupSeq < currentSeq.load()) {
             auto missing = persistence.readFrom(backupSeq);
             cout << "[Replication] Sending " << missing.size()
                  << " catch-up entries to backup :" << port << "\n";
             for (auto& [seq, cmd] : missing) {
-                ReplicationResult r = sendSeqWrite(host, port, seq, cmd);
-                if (r != ReplicationResult::SUCCESS) break;
-                newLastSeq = seq;
+                if (sendSeqWrite(host, port, seq, cmd) !=
+                        ReplicationResult::SUCCESS)
+                    break;
+                backupSeq = seq;
             }
-            cout << "[Replication] Catch-up complete for backup :"
-                 << port << "\n";
-        } else {
-            cout << "[Replication] Backup :" << port << " is up to date.\n";
         }
 
-        // Writes may have landed while we were replaying above.
-        // Finish under the primary's write lock: no new write can
-        // start, so the sequence stops moving and the last few
-        // entries can be sent until the backup really is level.
-        // Without this, a busy primary could stay ahead forever.
+        // Finish under the write lock (see step 3): no new write
+        // can start, so we can check the hash one last time and
+        // send whatever is still missing until it really matches.
         unique_lock<mutex> writeLock;
         if (monitorWriteMtx) writeLock = unique_lock<mutex>(*monitorWriteMtx);
-        long long again = 0;
-        if (queryBackupSeq(host, port, again)) {
-            newLastSeq = again;
-            if (again < currentSeq.load()) {
-                for (auto& [seq, cmd] : persistence.readFrom(again)) {
-                    ReplicationResult r = sendSeqWrite(host, port, seq, cmd);
-                    if (r != ReplicationResult::SUCCESS) break;
-                    newLastSeq = seq;
+
+        if (queryBackup(host, port, backupSeq, backupHash)) {
+            if (isDiverged(persistence, currentSeq,
+                           backupSeq, backupHash)) {
+                {
+                    lock_guard<mutex> lock(backupMtx);
+                    if (index < backups.size())
+                        backups[index].state = ReplicaState::DIVERGED;
+                }
+                if (classifyResponse(sendRaw(host, port, "RESYNC")) ==
+                        ReplicationResult::SUCCESS) {
+                    backupSeq = 0;
+                    backupHash = HASH_START;
                 }
             }
+            if (backupSeq < currentSeq.load()) {
+                for (auto& [seq, cmd] : persistence.readFrom(backupSeq)) {
+                    if (sendSeqWrite(host, port, seq, cmd) !=
+                            ReplicationResult::SUCCESS)
+                        break;
+                    backupSeq = seq;
+                }
+            }
+            queryBackup(host, port, backupSeq, backupHash);
         }
+
         long long primarySeq = currentSeq.load();
+        unsigned long long primaryHash = persistence.hash();
 
         lock_guard<mutex> lock(backupMtx);
         if (index >= backups.size()) return;
         BackupInfo& b = backups[index];
-        b.lastSeq = newLastSeq;
+        b.lastSeq = backupSeq;
+        b.hash = backupHash;
 
-        if (b.lastSeq == primarySeq) {
+        if (b.lastSeq == primarySeq && b.hash == primaryHash) {
             b.state = ReplicaState::HEALTHY;
             cout << "[Replication] Backup :" << b.port
                  << " caught up to seq=" << primarySeq << " — HEALTHY\n";
+        } else if (isDiverged(persistence, currentSeq,
+                              b.lastSeq, b.hash)) {
+            b.state = ReplicaState::DIVERGED;
+            cout << "[Replication] Backup :" << b.port
+                 << " still DIVERGED (seq=" << b.lastSeq
+                 << ", primary=" << primarySeq << ")\n";
         } else {
             b.state = ReplicaState::NEEDS_SYNC;
             cout << "[Replication] Backup :" << b.port
@@ -671,19 +792,47 @@ private:
                 if (state == ReplicaState::HEALTHY) {
                     // Probe healthy backups too. Otherwise a backup
                     // that dies stays "HEALTHY" in our table forever
-                    // and the minimum-healthy check below is a lie.
+                    // and the minimum-healthy check is a lie. The
+                    // probe also compares the log hash, so changed
+                    // data is caught even when numbers match.
                     long long backupSeq = 0;
-                    bool reachable = queryBackupSeq(host, port, backupSeq);
-                    lock_guard<mutex> lock(backupMtx);
-                    if (i < backups.size() &&
-                        backups[i].state == ReplicaState::HEALTHY) {
-                        if (reachable) {
-                            backups[i].lastSeq = backupSeq;
-                        } else {
+                    unsigned long long backupHash = HASH_START;
+                    bool reachable = queryBackup(host, port, backupSeq,
+                                                 backupHash);
+                    if (!reachable) {
+                        lock_guard<mutex> lock(backupMtx);
+                        if (i < backups.size() &&
+                            backups[i].state == ReplicaState::HEALTHY) {
                             backups[i].state = ReplicaState::UNREACHABLE;
                             cout << "[HealthMonitor] Backup :" << port
                                  << " stopped answering"
                                  << " — UNREACHABLE\n";
+                        }
+                        continue;
+                    }
+                    // Only judge seq/hash when no write is in
+                    // flight; mid-write, being one behind is normal.
+                    unique_lock<mutex> writeLock;
+                    if (monitorWriteMtx) {
+                        writeLock = unique_lock<mutex>(*monitorWriteMtx,
+                                                       try_to_lock);
+                        if (!writeLock.owns_lock()) continue;
+                    }
+                    lock_guard<mutex> lock(backupMtx);
+                    if (i < backups.size() &&
+                        backups[i].state == ReplicaState::HEALTHY) {
+                        backups[i].lastSeq = backupSeq;
+                        backups[i].hash = backupHash;
+                        if (monitorPersistence && monitorPrimarySeq &&
+                            isDiverged(*monitorPersistence,
+                                       *monitorPrimarySeq,
+                                       backupSeq, backupHash)) {
+                            backups[i].state = ReplicaState::DIVERGED;
+                            cout << "[HealthMonitor] Backup :" << port
+                                 << " has DIVERGED\n";
+                        } else if (monitorPrimarySeq &&
+                                   backupSeq < monitorPrimarySeq->load()) {
+                            backups[i].state = ReplicaState::NEEDS_SYNC;
                         }
                     }
                     continue;
@@ -691,12 +840,14 @@ private:
 
                 if (state == ReplicaState::UNREACHABLE) {
                     long long backupSeq = 0;
-                    if (queryBackupSeq(host, port, backupSeq)) {
+                    unsigned long long backupHash = HASH_START;
+                    if (queryBackup(host, port, backupSeq, backupHash)) {
                         lock_guard<mutex> lock(backupMtx);
                         if (i < backups.size() &&
                             backups[i].state == ReplicaState::UNREACHABLE) {
                             backups[i].state   = ReplicaState::NEEDS_SYNC;
                             backups[i].lastSeq = backupSeq;
+                            backups[i].hash    = backupHash;
                             cout << "[HealthMonitor] Backup :" << port
                                  << " reachable again (seq=" << backupSeq
                                  << ") — NEEDS_SYNC\n";
@@ -705,7 +856,8 @@ private:
                     continue;
                 }
 
-                if (state == ReplicaState::NEEDS_SYNC) {
+                if (state == ReplicaState::NEEDS_SYNC ||
+                    state == ReplicaState::DIVERGED) {
                     if (monitorPersistence && monitorPrimarySeq) {
                         catchUpBackup(i, *monitorPersistence, *monitorPrimarySeq);
                     }
@@ -730,7 +882,11 @@ public:
     // catchUpBackup() routine the Health Monitor uses at runtime.
     //
     void checkAndCatchUp(PersistenceManager& persistence,
-                         atomic<long long>& currentSeq) {
+                         atomic<long long>& currentSeq,
+                         mutex* writeMtx = nullptr) {
+        monitorPersistence = &persistence;
+        monitorPrimarySeq  = &currentSeq;
+        monitorWriteMtx    = writeMtx;
         size_t count;
         {
             lock_guard<mutex> lock(backupMtx);
@@ -742,7 +898,8 @@ public:
     }
 
     // Forward a write to all backups, update their lastSeq
-    vector<ReplicationResult> replicateWrite(long long seq, const string& cmd) {
+    vector<ReplicationResult> replicateWrite(long long seq, const string& cmd,
+                                             unsigned long long hashAfter = 0) {
         lock_guard<mutex> lock(backupMtx);
         vector<ReplicationResult> results;
         string fullCmd = "SEQWRITE " + to_string(seq) + " " + cmd;
@@ -762,6 +919,7 @@ public:
             if (result == ReplicationResult::SUCCESS) {
                 b.state   = ReplicaState::HEALTHY;
                 b.lastSeq = seq;
+                if (hashAfter != 0) b.hash = hashAfter;
                 cout << "[Replication] Backup :" << b.port
                      << " ACK seq=" << seq << "\n";
             } else if (result == ReplicationResult::GAP) {
@@ -778,13 +936,16 @@ public:
     }
 
     // Build STATUS string
-    string statusString(long long primarySeq) {
+    string statusString(long long primarySeq,
+                        unsigned long long primaryHash) {
         lock_guard<mutex> lock(backupMtx);
-        string s = "PRIMARY seq=" + to_string(primarySeq) + "\n";
+        string s = "PRIMARY seq=" + to_string(primarySeq) +
+                   " hash=" + to_string(primaryHash) + "\n";
         for (auto& b : backups) {
             long long behind = primarySeq - b.lastSeq;
             s += "BACKUP :" + to_string(b.port) +
                  " seq=" + to_string(b.lastSeq) +
+                 " hash=" + to_string(b.hash) +
                  " state=" + replicaStateToString(b.state) +
                  " behind=" + to_string(behind) + "\n";
         }
@@ -859,7 +1020,8 @@ private:
 
         // NEW: STATUS — show replication health
         if (cmd == "STATUS") {
-            return replication.statusString(seq.load()) + "END\n";
+            return replication.statusString(seq.load(),
+                                            persistence.hash()) + "END\n";
         }
 
         // NEW: KEYS — list all keys
@@ -890,7 +1052,7 @@ private:
             // write; OK is last so we never promise a write that
             // is not stored anywhere.
             persistence.append(s, "SET", tokens[1], tokens[2]);
-            replication.replicateWrite(s, writeCmd);
+            replication.replicateWrite(s, writeCmd, persistence.hash());
             engine.put(tokens[1], tokens[2]);
 
             return "OK\n";
@@ -910,7 +1072,7 @@ private:
             // for a different write, which the backups then ignore.
             // Same order as SET: log, backups, memory, reply.
             persistence.append(s, "DEL", tokens[1]);
-            replication.replicateWrite(s, writeCmd);
+            replication.replicateWrite(s, writeCmd, persistence.hash());
             string result = engine.del(tokens[1]);
             return result + "\n";
         }
@@ -1109,7 +1271,8 @@ int main(int argc, char* argv[]) {
 
     // Check backups and send any missing entries (catch-up)
     cout << "\n[Startup] Checking backups and catching up...\n";
-    replication.checkAndCatchUp(persistence, server.sequenceRef());
+    replication.checkAndCatchUp(persistence, server.sequenceRef(),
+                                &server.writeMutexRef());
     cout << "\n";
 
     // Start the background Health Monitor now that both the WAL
