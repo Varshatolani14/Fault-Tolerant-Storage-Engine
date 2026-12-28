@@ -21,6 +21,7 @@ jobs:
 
       - name: Bump version for the refresh test
         run: |
+          mv "${{ steps.build-v1.outputs.snap }}" fault-tolerant-kv-v1.snap
           sed -i 's/^version: "1.0"$/version: "1.1"/' snap/snapcraft.yaml
 
       - name: Build snap version 1.1
@@ -30,11 +31,11 @@ jobs:
       - name: Install and test the snap on this Ubuntu machine
         run: |
           bash scripts/test-snap.sh \
-            "${{ steps.build-v1.outputs.snap }}" \
+            fault-tolerant-kv-v1.snap \
             "${{ steps.build-v2.outputs.snap }}"
 
       - name: Keep the built snap
         uses: actions/upload-artifact@v4
         with:
           name: fault-tolerant-kv-snap
-          path: ${{ steps.build-v1.outputs.snap }}
+          path: fault-tolerant-kv-v1.snap

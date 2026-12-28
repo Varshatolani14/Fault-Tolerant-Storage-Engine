@@ -8,6 +8,29 @@ set -euo pipefail
 snap_v1="$1"
 snap_v2="$2"
 
+show_logs() {
+    echo "== snap services =="
+    sudo snap services fault-tolerant-kv || true
+    echo "== snap logs =="
+    sudo snap logs fault-tolerant-kv -n 100 || true
+}
+trap 'echo "FAILED at line $LINENO"; show_logs' ERR
+
+wait_for_set() {
+    # wait_for_set <key> <value>: services may need a few seconds
+    # to come up after install/restart before the primary listens.
+    for _ in $(seq 1 30); do
+        if [ "$(fault-tolerant-kv SET "$1" "$2" 2>/dev/null || true)" = "OK" ]; then
+            echo "SET $1 $2 -> OK"
+            return 0
+        fi
+        sleep 1
+    done
+    echo "SET $1 never succeeded" >&2
+    show_logs
+    exit 1
+}
+
 wait_for_get() {
     # wait_for_get <key> <expected>
     for _ in $(seq 1 30); do
@@ -34,7 +57,7 @@ sudo snap services fault-tolerant-kv
 sudo snap services fault-tolerant-kv | grep -c enabled
 
 echo "== write and read =="
-fault-tolerant-kv SET city Jaipur
+wait_for_set city Jaipur
 wait_for_get city Jaipur
 fault-tolerant-kv STATUS
 
@@ -57,12 +80,12 @@ sudo snap start fault-tolerant-kv
 wait_for_get city Jaipur
 
 echo "== refresh to version 2 =="
-fault-tolerant-kv SET before-refresh yes
+wait_for_set before-refresh yes
 wait_for_get before-refresh yes
 sudo snap install --dangerous "$snap_v2"
 sudo snap services fault-tolerant-kv
 wait_for_get before-refresh yes
-fault-tolerant-kv SET after-refresh yes
+wait_for_set after-refresh yes
 wait_for_get after-refresh yes
 
 echo "== revert to version 1 =="
