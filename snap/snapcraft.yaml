@@ -1,6 +1,7 @@
 name: fault-tolerant-kv
 version: "1.0"
 summary: Primary/backup key-value store over plain TCP
+license: MIT
 description: |
   A small key-value store in C++17. One primary node takes
   writes, logs them, and replicates them to two backup nodes.

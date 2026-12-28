@@ -120,35 +120,26 @@ fault-tolerant-kv GET city
 
 ## Register and upload
 
-The name `fault-tolerant-kv` was registered to Varsha's
-Snap Store account on 2026-12-28. The Snapcraft website has
-no web upload for a first revision, and the old automated
-builds service (build.snapcraft.io) no longer exists, so the
-first upload must go through the Snapcraft CLI with her
-login. Two ways:
+Done on 2026-12-28: the name `fault-tolerant-kv` is
+registered to Varsha's Snap Store account, revision 1
+(version 1.0, amd64) is uploaded and released to the
+`latest/edge` channel, and visibility is public:
+https://snapcraft.io/fault-tolerant-kv
 
-Directly, on a machine with snapcraft installed:
-
-```
-sudo snap install snapcraft --classic
-snapcraft login
-snapcraft upload --release=edge fault-tolerant-kv_1.0_amd64.snap
-```
-
-Or through GitHub Actions, so future publishes are one click.
-Export credentials restricted to this snap and the edge
-channel, save the file contents as the `STORE_LOGIN`
-repository secret, then run the "Publish snap" workflow
-(`.github/workflows/publish-snap.yml`) by hand:
+Install it with:
 
 ```
-snapcraft login
-snapcraft export-login --snaps=fault-tolerant-kv \
-    --channels=edge \
-    --acls package_access,package_push,package_update,package_release \
-    exported.txt
-# GitHub repo -> Settings -> Secrets and variables ->
-# Actions -> New repository secret: STORE_LOGIN = exported.txt
+sudo snap install fault-tolerant-kv --edge
 ```
 
-The exported credentials are a secret: never commit them.
+Notes from doing it: the Snapcraft website has no web
+upload for a first revision and the old automated builds
+service no longer exists, so the upload went through the
+Snapcraft CLI (`snapcraft upload --release=edge ...`) with
+credentials restricted to this snap and the edge channel.
+For future publishes, either run that command with a normal
+`snapcraft login`, or export restricted credentials, save
+them as the `STORE_LOGIN` repository secret, and run the
+manual "Publish snap" workflow
+(`.github/workflows/publish-snap.yml`). Exported
+credentials are a secret: never commit them.
