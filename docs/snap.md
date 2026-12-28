@@ -64,21 +64,37 @@ are accepted for exactly this reason.
 
 ## What was tested, and what was not
 
-Honest status: this machine has no `snapcraft` and no `snapd`
-(`which snapcraft snap` finds neither), so the snap has **not**
-been built, installed, or run here. What was checked here:
+Tested on a real Ubuntu machine on 2026-12-28: the Snap
+workflow in `.github/workflows/snap.yml` builds the snap with
+Snapcraft and runs `scripts/test-snap.sh` on a GitHub-hosted
+Ubuntu 26.04.1 LTS runner (snapd 2.78, amd64). Run
+52317809038 passed end to end (`SNAP TEST OK`):
 
-- `snap/snapcraft.yaml` parses as YAML and uses `base: core26`,
-  `grade: stable`, `confinement: strict`.
-- The wrapper scripts pass `sh -n` / `bash -n`.
-- The client wrapper was run against a real primary (with a
-  fake `snapctl` for the port) and SET/GET/STATUS/KEYS worked.
-- CMake install puts the three binaries in `bin/`, which is
-  where the wrappers look for them.
+- Install version 1.0: all three services `enabled` (start at
+  boot) and `active`.
+- `SET city Jaipur` -> OK, `GET city` -> Jaipur, STATUS showed
+  primary and both backups at seq=1 with the same hash,
+  HEALTHY.
+- `kill -9` the primary: it restarted by itself, data intact.
+- `kill -9` both backups: they restarted by themselves, data
+  intact, STATUS back to HEALTHY with matching hashes.
+- `snap stop` + `snap start` all services: data intact.
+- Refresh to a version 1.1 build: keys written before and
+  after the refresh both readable.
+- `snap revert` to 1.0: both refresh keys and `city` still
+  readable, seq=3, all three hashes equal — the logs in
+  `$SNAP_COMMON` survived refresh and revert as designed.
 
-The checklist below still needs a real Ubuntu machine with
-snapd. Record the real output here after running it; do not
-fill it in from memory.
+The first test run found a real bug before any upload: the
+wrapper scripts looked for the binaries in `$SNAP/bin/`, but
+CMake installs them to `usr/local/bin/` inside the snap, so
+every service crash-looped on install. The wrappers now use
+`$SNAP/usr/local/bin/`.
+
+Not tested: an actual reboot. A GitHub runner cannot reboot
+mid-job, so boot behaviour is covered only by the services
+being `enabled` plus the stop/start check above. A real
+reboot test still needs a machine of our own.
 
 ### Checklist for a real Ubuntu machine
 
@@ -91,7 +107,6 @@ fault-tolerant-kv GET city
 fault-tolerant-kv STATUS
 
 # Kill each service and check it comes back and data survives.
-sudo snap restart fault-tolerant-kv.primary
 sudo kill -9 "$(pidof primary_node)"
 snap services fault-tolerant-kv
 fault-tolerant-kv GET city
@@ -101,33 +116,39 @@ fault-tolerant-kv GET city
 sudo reboot
 snap services fault-tolerant-kv
 fault-tolerant-kv GET city
-
-# Write keys, refresh to a second version, check the keys.
-fault-tolerant-kv SET before-refresh yes
-# bump version in snap/snapcraft.yaml, pack again, then:
-sudo snap install --dangerous ./fault-tolerant-kv_<new>_amd64.snap
-fault-tolerant-kv GET before-refresh
-fault-tolerant-kv SET after-refresh yes
-
-# Revert and check which keys are still there. Because the
-# logs are in $SNAP_COMMON, both keys should still exist.
-sudo snap revert fault-tolerant-kv
-fault-tolerant-kv GET before-refresh
-fault-tolerant-kv GET after-refresh
-fault-tolerant-kv STATUS
 ```
 
-## Register and upload (Varsha runs these herself)
+## Register and upload
 
-The snap name must be registered to her account, and uploading
-needs her login, so these are hers to run:
+The name `fault-tolerant-kv` was registered to Varsha's
+Snap Store account on 2026-12-28. The Snapcraft website has
+no web upload for a first revision, and the old automated
+builds service (build.snapcraft.io) no longer exists, so the
+first upload must go through the Snapcraft CLI with her
+login. Two ways:
+
+Directly, on a machine with snapcraft installed:
 
 ```
+sudo snap install snapcraft --classic
 snapcraft login
-snapcraft register fault-tolerant-kv
-snapcraft pack
 snapcraft upload --release=edge fault-tolerant-kv_1.0_amd64.snap
 ```
 
-If the name is taken, pick another, change `name:` in
-`snap/snapcraft.yaml`, and register that instead.
+Or through GitHub Actions, so future publishes are one click.
+Export credentials restricted to this snap and the edge
+channel, save the file contents as the `STORE_LOGIN`
+repository secret, then run the "Publish snap" workflow
+(`.github/workflows/publish-snap.yml`) by hand:
+
+```
+snapcraft login
+snapcraft export-login --snaps=fault-tolerant-kv \
+    --channels=edge \
+    --acls package_access,package_push,package_update,package_release \
+    exported.txt
+# GitHub repo -> Settings -> Secrets and variables ->
+# Actions -> New repository secret: STORE_LOGIN = exported.txt
+```
+
+The exported credentials are a secret: never commit them.
