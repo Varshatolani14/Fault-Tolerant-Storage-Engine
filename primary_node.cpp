@@ -67,6 +67,8 @@
 #include <cstring>
 #include <atomic>
 #include <csignal>
+#include <cstdio>
+#include <filesystem>
 
 #ifdef _WIN32
     #include <winsock2.h>
@@ -193,80 +195,159 @@ public:
 
 // ============================================================
 //  PersistenceManager
-//  NEW: sequence-numbered WAL entries
-//  Format: "<seq> SET <key> <value>"  or  "<seq> DEL <key>"
+//  The write-ahead log. One line per write:
+//      "<seq> SET <key> <value> *<crc32>"
+//      "<seq> DEL <key> *<crc32>"
+//  The CRC is over everything before " *". It lets startup
+//  tell a complete line from one that was cut in half by a
+//  crash. Old logs without a CRC are still accepted, but a
+//  last line with no newline is always half-written.
 // ============================================================
+
+// Small CRC32 (IEEE) implementation, no outside library.
+static unsigned int crc32Of(const string& data) {
+    static unsigned int table[256];
+    static bool ready = false;
+    if (!ready) {
+        for (unsigned int i = 0; i < 256; ++i) {
+            unsigned int c = i;
+            for (int k = 0; k < 8; ++k)
+                c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            table[i] = c;
+        }
+        ready = true;
+    }
+    unsigned int crc = 0xFFFFFFFFu;
+    for (unsigned char ch : data)
+        crc = table[(crc ^ ch) & 0xFF] ^ (crc >> 8);
+    return crc ^ 0xFFFFFFFFu;
+}
+
+static string crcHex(const string& data) {
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%08x", crc32Of(data));
+    return buf;
+}
+
 class PersistenceManager {
 private:
     string logPath;
+    bool   fsyncAlways;
     mutex  fileMtx;
 
-public:
-    explicit PersistenceManager(const string& p) : logPath(p) {}
+    // Split "entry *crc" and check the CRC. Lines from old logs
+    // have no CRC; those are accepted as they are.
+    bool stripCrc(const string& line, string& entry) {
+        size_t pos = line.rfind(" *");
+        if (pos == string::npos) {
+            entry = line;
+            return true;
+        }
+        string given = line.substr(pos + 2);
+        if (given.size() != 8 ||
+            given.find_first_not_of("0123456789abcdef") != string::npos) {
+            entry = line;
+            return true;  // not a CRC suffix, treat as old format
+        }
+        entry = line.substr(0, pos);
+        return crcHex(entry) == given;
+    }
 
-    //
-    // Replay the WAL into the engine on startup.
-    // Returns the highest sequence number found in the log
-    // so the primary knows where to continue from.
-    //
+    // Parse one log entry. Returns false if the line is broken.
+    bool parseEntry(const string& entry, long long& seq,
+                    string& cmd, string& key, string& value) {
+        istringstream iss(entry);
+        string first;
+        if (!(iss >> first)) return false;
+        seq = 0;
+        bool hasSeq = !first.empty() &&
+                      first.find_first_not_of("0123456789") == string::npos;
+        if (hasSeq) {
+            if (!parseNumber(first, seq)) return false;
+            if (!(iss >> cmd)) return false;
+        } else {
+            cmd = first;
+        }
+        if (!(iss >> key)) return false;
+        if (cmd != "SET" && cmd != "DEL") return false;
+        value.clear();
+        if (cmd == "SET") {
+            getline(iss, value);
+            if (!value.empty() && value[0] == ' ') value.erase(0, 1);
+            if (value.empty()) return false;
+        }
+        return true;
+    }
+
+public:
+    explicit PersistenceManager(const string& p, bool fsync = true)
+        : logPath(p), fsyncAlways(fsync) {}
+
+    // Replay the log into the engine on startup.
+    // Returns the highest sequence number in the log, or -1 if a
+    // line in the middle is broken. A broken last line is cut
+    // off the file: that write was never answered OK, so losing
+    // it is correct, and keeping half of it would join it to
+    // the next write and corrupt both.
     long long replay(StorageEngine& engine) {
-        ifstream in(logPath);
+        ifstream in(logPath, ios::binary);
         if (!in.is_open()) {
             cout << "[WAL] No log found — starting fresh.\n";
             return 0;
         }
-        string line;
-        int count = 0;
+        string content((istreambuf_iterator<char>(in)),
+                       istreambuf_iterator<char>());
+        in.close();
+
         long long maxSeq = 0;
-
-        while (getline(in, line)) {
-            if (line.empty()) continue;
-            istringstream iss(line);
-
-            // Try to parse new format: "<seq> <cmd> <key> [value]"
-            // Fall back to old format: "<cmd> <key> [value]"
-            long long seq = 0;
-            string first;
-            iss >> first;
-
-            string cmd, key, value;
-            // If first token is a number it is the sequence
-            bool hasSeq = !first.empty() &&
-                          first.find_first_not_of("0123456789") == string::npos;
-            if (hasSeq) {
-                if (!parseNumber(first, seq)) {
-                    cerr << "[WAL] Bad sequence number in "
-                         << logPath << ": " << line << "\n";
-                    return -1;
-                }
-                iss >> cmd;
-            } else {
-                cmd = first;
+        int count = 0;
+        size_t start = 0;
+        while (start < content.size()) {
+            size_t newline = content.find('\n', start);
+            if (newline == string::npos) {
+                cerr << "[WAL] Removing half-written last line in "
+                     << logPath << "\n";
+                std::error_code ec;
+                std::filesystem::resize_file(logPath, start, ec);
+                break;
             }
-            iss >> key;
-            if ((cmd != "SET" && cmd != "DEL") || key.empty()) {
-                cerr << "[WAL] Bad line in " << logPath
-                     << ": " << line << "\n";
+            string line = content.substr(start, newline - start);
+            bool isLast = (newline + 1 == content.size());
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+
+            string entry;
+            long long seq = 0;
+            string cmd, key, value;
+            bool ok = !line.empty() && stripCrc(line, entry) &&
+                      parseEntry(entry, seq, cmd, key, value);
+            if (!ok) {
+                if (isLast) {
+                    cerr << "[WAL] Removing broken last line in "
+                         << logPath << ": " << line << "\n";
+                    std::error_code ec;
+                    std::filesystem::resize_file(logPath, start, ec);
+                    break;
+                }
+                cerr << "[WAL] Broken line in the middle of "
+                     << logPath << ": " << line << "\n"
+                     << "[WAL] Refusing to start. Fix or remove "
+                     << "that line by hand.\n";
                 return -1;
             }
 
-            if (cmd == "SET") {
-                getline(iss, value);
-                if (!value.empty() && value[0]==' ') value.erase(0,1);
-                engine.put(key, value);
-            } else if (cmd == "DEL") {
-                engine.del(key);
-            }
-
+            if (cmd == "SET") engine.put(key, value);
+            else engine.del(key);
             if (seq > maxSeq) maxSeq = seq;
             ++count;
+            start = newline + 1;
         }
         cout << "[WAL] Replayed " << count
              << " entries. Last sequence: " << maxSeq << "\n";
         return maxSeq;
     }
 
-    // Read the full WAL as raw lines (for catch-up replication)
+    // Entries after afterSeq, for catch-up replication.
+    // Returns pairs of (seq, "SET key value" / "DEL key").
     vector<pair<long long, string>> readFrom(long long afterSeq) {
         vector<pair<long long, string>> entries;
         ifstream in(logPath);
@@ -274,34 +355,48 @@ public:
         string line;
         while (getline(in, line)) {
             if (line.empty()) continue;
-            istringstream iss(line);
-            string first; iss >> first;
-            bool hasSeq = !first.empty() &&
-                          first.find_first_not_of("0123456789") == string::npos;
-            if (hasSeq) {
-                long long seq = 0;
-                if (!parseNumber(first, seq)) continue;
-                if (seq > afterSeq) {
-                    // rest of line after the sequence number
-                    string rest;
-                    getline(iss, rest);
-                    if (!rest.empty() && rest[0]==' ') rest.erase(0,1);
-                    entries.push_back({seq, rest});
-                }
+            string entry;
+            if (!stripCrc(line, entry)) continue;
+            long long seq = 0;
+            string cmd, key, value;
+            if (!parseEntry(entry, seq, cmd, key, value)) continue;
+            if (seq > afterSeq) {
+                string rest = cmd + " " + key;
+                if (cmd == "SET") rest += " " + value;
+                entries.push_back({seq, rest});
             }
         }
         return entries;
     }
 
-    // Append a sequenced write entry
+    // Append one write, with its CRC.
+    // fsync always: ask the disk to really store the line before
+    // we answer OK. That survives losing power, but is slower.
+    // fsync never: the line sits in the OS cache. Killing the
+    // process still keeps it (the OS writes it out), but losing
+    // power can lose the last writes.
     void append(long long seq, const string& cmd,
                 const string& key, const string& value = "") {
         lock_guard<mutex> lock(fileMtx);
-        ofstream out(logPath, ios::app);
-        if (value.empty())
-            out << seq << " " << cmd << " " << key << "\n";
-        else
-            out << seq << " " << cmd << " " << key << " " << value << "\n";
+        string entry = to_string(seq) + " " + cmd + " " + key;
+        if (!value.empty()) entry += " " + value;
+        string line = entry + " *" + crcHex(entry) + "\n";
+
+        FILE* out = fopen(logPath.c_str(), "a");
+        if (!out) {
+            cerr << "[WAL] Cannot open " << logPath << " for append\n";
+            return;
+        }
+        fwrite(line.c_str(), 1, line.size(), out);
+        fflush(out);
+        if (fsyncAlways) {
+#ifdef _WIN32
+            _commit(_fileno(out));
+#else
+            fsync(fileno(out));
+#endif
+        }
+        fclose(out);
     }
 };
 
@@ -961,7 +1056,7 @@ int main(int argc, char* argv[]) {
     if (argc < 4) {
         cerr << "Usage: " << argv[0]
              << " <primaryPort> <backup1Port> <backup2Port>"
-             << " [--min-healthy-backups <n>] [--bind <addr>]\n";
+             << " [--min-healthy-backups <n>] [--bind <addr>] [--fsync always|never]\n";
         return 1;
     }
 
@@ -974,6 +1069,7 @@ int main(int argc, char* argv[]) {
     }
     int minHealthyBackups = 1;
     string bindAddress = "127.0.0.1";
+    bool fsyncAlways = true;
     for (int i = 4; i < argc; ++i) {
         string arg = argv[i];
         long long value = 0;
@@ -983,6 +1079,10 @@ int main(int argc, char* argv[]) {
             ++i;
         } else if (arg == "--bind" && i + 1 < argc) {
             bindAddress = argv[++i];
+        } else if (arg == "--fsync" && i + 1 < argc &&
+                   (string(argv[i + 1]) == "always" ||
+                    string(argv[i + 1]) == "never")) {
+            fsyncAlways = (string(argv[++i]) == "always");
         } else {
             cerr << "Unknown or bad option: " << arg << "\n";
             return 1;
@@ -991,7 +1091,7 @@ int main(int argc, char* argv[]) {
     string logFile  = "kv_primary_" + to_string(primaryPort) + ".log";
 
     StorageEngine      engine;
-    PersistenceManager persistence(logFile);
+    PersistenceManager persistence(logFile, fsyncAlways);
     ReplicationManager replication;
 
     // Port 0 means "no backup in this slot" (used by benchmarks).
