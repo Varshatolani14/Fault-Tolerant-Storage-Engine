@@ -129,9 +129,21 @@ it usually costs much more.
 
 ## Snap
 
-`snap/snapcraft.yaml` packages the three services and a user
-command for Ubuntu. See [docs/snap.md](docs/snap.md) —
-including what has not been tested on a real machine yet.
+On Ubuntu, install it from the Snap Store:
+
+```
+sudo snap install fault-tolerant-kv --edge
+fault-tolerant-kv SET city Jaipur
+fault-tolerant-kv GET city
+fault-tolerant-kv STATUS
+```
+
+The snap runs the primary and both backups as services that
+start at boot and restart after a crash. It is published on
+the edge channel:
+[snapcraft.io/fault-tolerant-kv](https://snapcraft.io/fault-tolerant-kv).
+Packaging, ports, where the logs live, and what was tested on
+a real Ubuntu machine are in [docs/snap.md](docs/snap.md).
 
 ## About this code
 
