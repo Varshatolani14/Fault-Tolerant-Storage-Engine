@@ -1,0 +1,29 @@
+#!/bin/sh
+# Runs on install and on `snap set`. Check the ports are sane,
+# then restart the services so they pick up any change.
+set -eu
+
+check_port() {
+    value="$(snapctl get "$1")"
+    [ -z "$value" ] && return 0
+    case "$value" in
+        ''|*[!0-9]*)
+            echo "$1 must be a number, got: $value" >&2
+            exit 1
+            ;;
+    esac
+    if [ "$value" -lt 1 ] || [ "$value" -gt 65535 ]; then
+        echo "$1 must be between 1 and 65535, got: $value" >&2
+        exit 1
+    fi
+}
+
+check_port primary-port
+check_port backup1-port
+check_port backup2-port
+
+# On first install the services may not be running yet, so do
+# not fail the hook if a restart does nothing.
+snapctl restart "$SNAP_NAME.backup1" || true
+snapctl restart "$SNAP_NAME.backup2" || true
+snapctl restart "$SNAP_NAME.primary" || true

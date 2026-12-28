@@ -1,0 +1,59 @@
+name: fault-tolerant-kv
+version: "1.0"
+summary: Primary/backup key-value store over plain TCP
+description: |
+  A small key-value store in C++17. One primary node takes
+  writes, logs them, and replicates them to two backup nodes.
+  Talk to it with the fault-tolerant-kv command, for example:
+  fault-tolerant-kv SET city Jaipur
+
+# core26 is the current recommended stable base.
+base: core26
+grade: stable
+confinement: strict
+
+apps:
+  # The command the user runs. It sends one line to the primary.
+  # It only connects out, so it needs network, not network-bind.
+  fault-tolerant-kv:
+    command: bin/kv-client.sh
+    plugs: [network]
+
+  # The primary listens for clients (network-bind) and connects
+  # out to both backups (network). It starts after the backups,
+  # comes up at boot, and is restarted if it crashes.
+  primary:
+    command: bin/run-primary.sh
+    daemon: simple
+    restart-condition: always
+    after: [backup1, backup2]
+    plugs: [network, network-bind]
+
+  # Backups only listen and answer. They never connect out, so
+  # they do not get the network plug.
+  backup1:
+    command: bin/run-backup1.sh
+    daemon: simple
+    restart-condition: always
+    plugs: [network-bind]
+
+  backup2:
+    command: bin/run-backup2.sh
+    daemon: simple
+    restart-condition: always
+    plugs: [network-bind]
+
+parts:
+  kv-store:
+    plugin: cmake
+    source: .
+    cmake-parameters:
+      - -DCMAKE_BUILD_TYPE=Release
+    build-packages:
+      - g++
+
+  wrappers:
+    plugin: dump
+    source: snap/local
+    organize:
+      "*.sh": bin/

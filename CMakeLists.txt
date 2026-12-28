@@ -18,6 +18,9 @@ target_link_libraries(primary_node PRIVATE Threads::Threads)
 target_link_libraries(backup_node PRIVATE Threads::Threads)
 target_link_libraries(benchmark PRIVATE Threads::Threads)
 
+install(TARGETS primary_node backup_node benchmark
+        RUNTIME DESTINATION bin)
+
 if(WIN32)
     target_link_libraries(primary_node PRIVATE ws2_32)
     target_link_libraries(backup_node PRIVATE ws2_32)
