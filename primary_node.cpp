@@ -62,6 +62,7 @@
 #include <mutex>
 #include <chrono>
 #include <list>
+#include <deque>
 #include <unordered_map>
 #include <algorithm>
 #include <cstring>
@@ -488,7 +489,7 @@ static string replicaStateToString(ReplicaState s) {
 
 // ============================================================
 //  ReplicationResult
-//  Structured outcome of a single sendRaw() round-trip.
+//  Structured outcome of a single backup round-trip.
 // ============================================================
 enum class ReplicationResult {
     SUCCESS,
@@ -510,17 +511,32 @@ private:
         long long    lastSeq = 0;   // last sequence this backup confirmed
         unsigned long long hash = HASH_START;
         ReplicaState state   = ReplicaState::INITIALIZING;
+        // One open connection to this backup, reused for every
+        // write. Opening a fresh connection per write was simple,
+        // but the connect/close cost dominated each write.
+        // connMtx makes sure only one thread uses the connection
+        // at a time, so replies cannot get mixed up.
+        socket_t     conn = SOCK_INVALID;
+        string       leftover;
+        mutex        connMtx;
+
+        BackupInfo(const string& h, int p) : host(h), port(p) {}
     };
 
-    vector<BackupInfo> backups;
+    // deque, not vector: BackupInfo contains a mutex, and its
+    // address must stay stable while other threads use it.
+    deque<BackupInfo> backups;
     mutex backupMtx;
 
-    // Send one command to one backup over a fresh connection.
-    // Returns the response string or "" on failure.
-    string sendRaw(const string& host, int port, const string& cmd) {
-        socket_t s = socket(AF_INET, SOCK_STREAM, 0);
-        if (s == SOCK_INVALID) return "";
+    BackupInfo* backupAt(size_t index) {
+        lock_guard<mutex> lock(backupMtx);
+        if (index >= backups.size()) return nullptr;
+        return &backups[index];
+    }
 
+    bool connectBackup(BackupInfo& b) {
+        socket_t s = socket(AF_INET, SOCK_STREAM, 0);
+        if (s == SOCK_INVALID) return false;
 #ifdef _WIN32
         DWORD tv = 2000;
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char*)&tv, sizeof(tv));
@@ -530,43 +546,64 @@ private:
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 #endif
-
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
-        addr.sin_port   = htons(port);
-        inet_pton(AF_INET, host.c_str(), &addr.sin_addr);
-
-        if (connect(s, (sockaddr*)&addr, sizeof(addr)) != 0) {
+        addr.sin_port   = htons(b.port);
+        if (inet_pton(AF_INET, b.host.c_str(), &addr.sin_addr) != 1 ||
+            connect(s, (sockaddr*)&addr, sizeof(addr)) != 0) {
             CLOSE_SOCKET(s);
-            return "";
+            return false;
         }
-
-        string msg = cmd + "\n";
-        if (!sendAll(s, msg)) {
-            CLOSE_SOCKET(s);
-            return "";
-        }
-
-        // Read until the newline. One recv() is not a whole reply:
-        // TCP can split a reply across packets.
-        string resp;
-        char buf[256];
-        while (resp.find('\n') == string::npos) {
-            int n = recv(s, buf, sizeof(buf), 0);
-            if (n <= 0) {
-                CLOSE_SOCKET(s);
-                return "";
-            }
-            resp.append(buf, n);
-        }
-        CLOSE_SOCKET(s);
-        while (!resp.empty() &&
-               (resp.back()=='\n'||resp.back()=='\r'||resp.back()==' '))
-            resp.pop_back();
-        return resp;
+        b.conn = s;
+        b.leftover.clear();
+        return true;
     }
 
-    // Classify a sendRaw() response into a structured result.
+    // Send one command on the backup's open connection and read
+    // its one-line reply. If the connection has broken (backup
+    // restarted, network hiccup), reconnect and try once more.
+    // Retrying is safe here: SEQWRITE with an old sequence is a
+    // no-op on the backup, and GETSEQ/RESYNC can be repeated.
+    // Returns the response, or "" on failure.
+    string sendToBackup(BackupInfo& b, const string& cmd) {
+        lock_guard<mutex> lock(b.connMtx);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (b.conn == SOCK_INVALID && !connectBackup(b))
+                return "";
+            if (!sendAll(b.conn, cmd + "\n")) {
+                CLOSE_SOCKET(b.conn);
+                b.conn = SOCK_INVALID;
+                continue;
+            }
+            // Read until the newline. One recv() is not a whole
+            // reply: TCP can split a reply across packets.
+            string resp;
+            bool ok = true;
+            while (true) {
+                size_t pos = b.leftover.find('\n');
+                if (pos != string::npos) {
+                    resp = b.leftover.substr(0, pos);
+                    b.leftover.erase(0, pos + 1);
+                    break;
+                }
+                char buf[256];
+                int n = recv(b.conn, buf, sizeof(buf), 0);
+                if (n <= 0) { ok = false; break; }
+                b.leftover.append(buf, n);
+            }
+            if (ok) {
+                while (!resp.empty() && resp.back() == '\r')
+                    resp.pop_back();
+                return resp;
+            }
+            CLOSE_SOCKET(b.conn);
+            b.conn = SOCK_INVALID;
+            b.leftover.clear();
+        }
+        return "";
+    }
+
+    // Classify a backup response into a structured result.
     // "" (socket failure / timeout) -> UNREACHABLE
     // "OK..."  -> SUCCESS
     // "GAP..." -> GAP
@@ -595,9 +632,9 @@ private:
 
     // GETSEQ round-trip, no BackupInfo/lock involved.
     // Reply is "SEQ <number> <log hash>".
-    bool queryBackup(const string& host, int port, long long& outSeq,
+    bool queryBackup(BackupInfo& b, long long& outSeq,
                      unsigned long long& outHash) {
-        string resp = sendRaw(host, port, "GETSEQ");
+        string resp = sendToBackup(b, "GETSEQ");
         if (resp.empty() || resp.substr(0, 3) != "SEQ") return false;
         istringstream iss(resp.substr(4));
         long long seq = 0;
@@ -620,9 +657,10 @@ private:
     }
 
     // Single SEQWRITE round-trip, no BackupInfo/lock involved.
-    ReplicationResult sendSeqWrite(const string& host, int port,
+    ReplicationResult sendSeqWrite(BackupInfo& b,
                                     long long seq, const string& cmd) {
-        string resp = sendRaw(host, port, "SEQWRITE " + to_string(seq) + " " + cmd);
+        string resp = sendToBackup(b, "SEQWRITE " + to_string(seq) +
+                                      " " + cmd);
         return classifyResponse(resp);
     }
 
@@ -639,17 +677,14 @@ private:
     // if still behind. Unreachable backups go straight to UNREACHABLE.
     void catchUpBackup(size_t index, PersistenceManager& persistence,
                         atomic<long long>& currentSeq) {
-        string host; int port = 0;
-        {
-            lock_guard<mutex> lock(backupMtx);
-            if (index >= backups.size()) return;
-            host = backups[index].host;
-            port = backups[index].port;
-        }
+        BackupInfo* info = backupAt(index);
+        if (!info) return;
+        string host = info->host;
+        int port = info->port;
 
         long long backupSeq = 0;
         unsigned long long backupHash = HASH_START;
-        if (!queryBackup(host, port, backupSeq, backupHash)) {
+        if (!queryBackup(*info, backupSeq, backupHash)) {
             cerr << "[Replication] Backup " << host << ":" << port
                  << " unreachable.\n";
             lock_guard<mutex> lock(backupMtx);
@@ -680,7 +715,7 @@ private:
             // copy the whole log to it again below.
             cout << "[Replication] Backup :" << port
                  << " has DIVERGED — resyncing all data\n";
-            string resp = sendRaw(host, port, "RESYNC");
+            string resp = sendToBackup(*info, "RESYNC");
             if (classifyResponse(resp) != ReplicationResult::SUCCESS) {
                 lock_guard<mutex> lock(backupMtx);
                 if (index < backups.size())
@@ -696,7 +731,7 @@ private:
             cout << "[Replication] Sending " << missing.size()
                  << " catch-up entries to backup :" << port << "\n";
             for (auto& [seq, cmd] : missing) {
-                if (sendSeqWrite(host, port, seq, cmd) !=
+                if (sendSeqWrite(*info, seq, cmd) !=
                         ReplicationResult::SUCCESS)
                     break;
                 backupSeq = seq;
@@ -709,7 +744,7 @@ private:
         unique_lock<mutex> writeLock;
         if (monitorWriteMtx) writeLock = unique_lock<mutex>(*monitorWriteMtx);
 
-        if (queryBackup(host, port, backupSeq, backupHash)) {
+        if (queryBackup(*info, backupSeq, backupHash)) {
             if (isDiverged(persistence, currentSeq,
                            backupSeq, backupHash)) {
                 {
@@ -717,7 +752,7 @@ private:
                     if (index < backups.size())
                         backups[index].state = ReplicaState::DIVERGED;
                 }
-                if (classifyResponse(sendRaw(host, port, "RESYNC")) ==
+                if (classifyResponse(sendToBackup(*info, "RESYNC")) ==
                         ReplicationResult::SUCCESS) {
                     backupSeq = 0;
                     backupHash = HASH_START;
@@ -725,13 +760,13 @@ private:
             }
             if (backupSeq < currentSeq.load()) {
                 for (auto& [seq, cmd] : persistence.readFrom(backupSeq)) {
-                    if (sendSeqWrite(host, port, seq, cmd) !=
+                    if (sendSeqWrite(*info, seq, cmd) !=
                             ReplicationResult::SUCCESS)
                         break;
                     backupSeq = seq;
                 }
             }
-            queryBackup(host, port, backupSeq, backupHash);
+            queryBackup(*info, backupSeq, backupHash);
         }
 
         long long primarySeq = currentSeq.load();
@@ -780,6 +815,9 @@ private:
                     port  = backups[i].port;
                 }
 
+                BackupInfo* info = backupAt(i);
+                if (!info) break;
+
                 // RECOVERING only exists transiently inside a
                 // catchUpBackup() call made by this same thread, so
                 // it is never observed here — treated as a no-op
@@ -797,7 +835,7 @@ private:
                     // data is caught even when numbers match.
                     long long backupSeq = 0;
                     unsigned long long backupHash = HASH_START;
-                    bool reachable = queryBackup(host, port, backupSeq,
+                    bool reachable = queryBackup(*info, backupSeq,
                                                  backupHash);
                     if (!reachable) {
                         lock_guard<mutex> lock(backupMtx);
@@ -841,7 +879,7 @@ private:
                 if (state == ReplicaState::UNREACHABLE) {
                     long long backupSeq = 0;
                     unsigned long long backupHash = HASH_START;
-                    if (queryBackup(host, port, backupSeq, backupHash)) {
+                    if (queryBackup(*info, backupSeq, backupHash)) {
                         lock_guard<mutex> lock(backupMtx);
                         if (i < backups.size() &&
                             backups[i].state == ReplicaState::UNREACHABLE) {
@@ -872,7 +910,7 @@ private:
 public:
     void addBackup(const string& host, int port) {
         lock_guard<mutex> lock(backupMtx);
-        backups.push_back({host, port});
+        backups.emplace_back(host, port);
         cout << "[Replication] Registered backup "
              << host << ":" << port << "\n";
     }
@@ -897,32 +935,43 @@ public:
         }
     }
 
-    // Forward a write to all backups, update their lastSeq
+    // Forward a write to all healthy backups at the same time,
+    // one thread per backup, then record who answered. The state
+    // mutex is not held during network I/O.
     vector<ReplicationResult> replicateWrite(long long seq, const string& cmd,
                                              unsigned long long hashAfter = 0) {
-        lock_guard<mutex> lock(backupMtx);
-        vector<ReplicationResult> results;
-        string fullCmd = "SEQWRITE " + to_string(seq) + " " + cmd;
-
-        for (auto& b : backups) {
-            // Only HEALTHY replicas receive live writes; a replica that
-            // needs sync, is recovering, still initializing, or is
-            // unreachable is skipped until the Health Monitor recovers it.
-            if (b.state != ReplicaState::HEALTHY) {
-                continue;
+        vector<BackupInfo*> targets;
+        {
+            lock_guard<mutex> lock(backupMtx);
+            for (auto& b : backups) {
+                // Only HEALTHY replicas receive live writes; the
+                // health monitor recovers the others by catch-up.
+                if (b.state == ReplicaState::HEALTHY)
+                    targets.push_back(&b);
             }
+        }
 
-            string resp = sendRaw(b.host, b.port, fullCmd);
-            ReplicationResult result = classifyResponse(resp);
-            results.push_back(result);
+        string fullCmd = "SEQWRITE " + to_string(seq) + " " + cmd;
+        vector<ReplicationResult> results(targets.size());
+        vector<thread> threads;
+        for (size_t i = 0; i < targets.size(); ++i) {
+            threads.emplace_back([this, &targets, &results, i, &fullCmd] {
+                string resp = sendToBackup(*targets[i], fullCmd);
+                results[i] = classifyResponse(resp);
+            });
+        }
+        for (auto& t : threads) t.join();
 
-            if (result == ReplicationResult::SUCCESS) {
+        lock_guard<mutex> lock(backupMtx);
+        for (size_t i = 0; i < targets.size(); ++i) {
+            BackupInfo& b = *targets[i];
+            if (results[i] == ReplicationResult::SUCCESS) {
                 b.state   = ReplicaState::HEALTHY;
                 b.lastSeq = seq;
                 if (hashAfter != 0) b.hash = hashAfter;
                 cout << "[Replication] Backup :" << b.port
                      << " ACK seq=" << seq << "\n";
-            } else if (result == ReplicationResult::GAP) {
+            } else if (results[i] == ReplicationResult::GAP) {
                 cerr << "[Replication] Backup :" << b.port
                      << " did not ACK seq=" << seq << "\n";
                 b.state = ReplicaState::NEEDS_SYNC;
@@ -977,6 +1026,9 @@ public:
     ~ReplicationManager() {
         monitorRunning.store(false);
         if (monitorThread.joinable()) monitorThread.join();
+        for (auto& b : backups) {
+            if (b.conn != SOCK_INVALID) CLOSE_SOCKET(b.conn);
+        }
     }
 };
 
