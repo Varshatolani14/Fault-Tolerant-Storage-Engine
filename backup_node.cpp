@@ -43,6 +43,7 @@
 #include <algorithm>
 #include <cstring>
 #include <atomic>
+#include <csignal>
 
 #ifdef _WIN32
     #include <winsock2.h>
@@ -64,6 +65,27 @@
 #endif
 
 using namespace std;
+
+// Send every byte, not just whatever one send() accepts. A client
+// that has already left makes send() fail with EPIPE; on Linux it
+// also raises SIGPIPE, which kills the whole process by default.
+// MSG_NOSIGNAL (and ignoring SIGPIPE in main) turns that back into
+// a normal error we can check.
+static bool sendAll(socket_t sock, const string& data) {
+    size_t sent = 0;
+    while (sent < data.size()) {
+#ifdef MSG_NOSIGNAL
+        int n = send(sock, data.c_str() + sent,
+                     (int)(data.size() - sent), MSG_NOSIGNAL);
+#else
+        int n = send(sock, data.c_str() + sent,
+                     (int)(data.size() - sent), 0);
+#endif
+        if (n <= 0) return false;
+        sent += (size_t)n;
+    }
+    return true;
+}
 
 // ============================================================
 //  LRUStorageEngine
@@ -315,7 +337,10 @@ private:
 
                 cout << "[Backup:" << port << "] CMD: " << line << "\n";
                 string resp = applyCommand(line);
-                send(sock, resp.c_str(), (int)resp.size(), 0);
+                if (!sendAll(sock, resp)) {
+                    CLOSE_SOCKET(sock);
+                    return;
+                }
             }
         }
         CLOSE_SOCKET(sock);
@@ -370,6 +395,9 @@ public:
 //  main
 // ============================================================
 int main(int argc, char* argv[]) {
+#ifndef _WIN32
+    signal(SIGPIPE, SIG_IGN);
+#endif
     int port = 9002;
     if (argc >= 2) port = stoi(argv[1]);
 
