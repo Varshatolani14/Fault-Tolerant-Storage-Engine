@@ -697,7 +697,11 @@ private:
             replication.replicateWrite(s, writeCmd);
 
             string result = engine.del(tokens[1]);
-            if (result == "OK") persistence.append(s, "DEL", tokens[1]);
+            // Log every sequence number we use, even when there was
+            // nothing to delete. Otherwise the primary restarts from
+            // a lower number than the backups and reuses a number
+            // for a different write, which the backups then ignore.
+            persistence.append(s, "DEL", tokens[1]);
             return result + "\n";
         }
 
