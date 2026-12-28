@@ -66,6 +66,30 @@
 
 using namespace std;
 
+// A single command line may be at most this long. Without a limit,
+// a client that never sends a newline makes the server buffer
+// input in memory forever.
+static const size_t MAX_LINE = 8192;
+
+// Parse a port / small number without stoi() throwing at us.
+static bool parseNumber(const string& text, long long& out) {
+    try {
+        size_t used = 0;
+        out = stoll(text, &used);
+        return used == text.size();
+    } catch (...) {
+        return false;
+    }
+}
+
+static bool parsePort(const string& text, int& out, bool allowZero) {
+    long long value = 0;
+    if (!parseNumber(text, value)) return false;
+    if (value < (allowZero ? 0 : 1) || value > 65535) return false;
+    out = (int)value;
+    return true;
+}
+
 // Send every byte, not just whatever one send() accepts. A client
 // that has already left makes send() fail with EPIPE; on Linux it
 // also raises SIGPIPE, which kills the whole process by default.
@@ -173,12 +197,21 @@ public:
             string cmd, key, value;
 
             if (hasSeq) {
-                seq = stoll(first);
+                if (!parseNumber(first, seq)) {
+                    cerr << "[WAL] Bad sequence number in "
+                         << logPath << ": " << line << "\n";
+                    return -1;
+                }
                 iss >> cmd;
             } else {
                 cmd = first;
             }
             iss >> key;
+            if ((cmd != "SET" && cmd != "DEL") || key.empty()) {
+                cerr << "[WAL] Bad line in " << logPath
+                     << ": " << line << "\n";
+                return -1;
+            }
 
             if (cmd == "SET") {
                 getline(iss, value);
@@ -218,6 +251,7 @@ private:
     PersistenceManager& persistence;
     atomic<long long>   lastSeq;
     mutex               applyMtx;
+    string              bindAddress;
 
     string applyCommand(const string& raw) {
         istringstream iss(raw);
@@ -248,9 +282,13 @@ private:
             // step. Two SEQWRITEs at once could both pass the
             // check and then apply out of order.
             lock_guard<mutex> applyLock(applyMtx);
-            // tokens[1] = seq number, rest = actual command
+            // tokens[1] = seq number, rest = actual command.
+            // Check it exists first: a bare "SEQWRITE" used to
+            // read past the end of tokens and crash the backup.
+            if (tokens.size() < 3) return "ERROR: bad SEQWRITE\n";
             long long seq = 0;
-            try { seq = stoll(tokens[1]); } catch(...) { return "ERROR: bad seq\n"; }
+            if (!parseNumber(tokens[1], seq) || seq < 1)
+                return "ERROR: bad seq\n";
 
             // Re-parse the actual command from rest
             istringstream iss2(rest);
@@ -261,6 +299,8 @@ private:
 
             transform(innerCmd.begin(), innerCmd.end(),
                       innerCmd.begin(), ::toupper);
+            if ((innerCmd != "SET" && innerCmd != "DEL") || key.empty())
+                return "ERROR: bad SEQWRITE\n";
 
             long long current = lastSeq.load();
 
@@ -329,7 +369,18 @@ private:
             leftover += string(buffer, n);
 
             size_t pos;
+            if ((pos = leftover.find('\n')) == string::npos &&
+                leftover.size() > MAX_LINE) {
+                cerr << "[Backup:" << port << "] Line too long, closing.\n";
+                CLOSE_SOCKET(sock);
+                return;
+            }
             while ((pos = leftover.find('\n')) != string::npos) {
+                if (pos > MAX_LINE) {
+                    cerr << "[Backup:" << port << "] Line too long, closing.\n";
+                    CLOSE_SOCKET(sock);
+                    return;
+                }
                 string line = leftover.substr(0, pos);
                 leftover.erase(0, pos+1);
                 if (!line.empty() && line.back()=='\r') line.pop_back();
@@ -348,25 +399,50 @@ private:
 
 public:
     BackupServer(int p, LRUStorageEngine& eng,
-                 PersistenceManager& pers, long long startSeq)
+                 PersistenceManager& pers, long long startSeq,
+                 const string& bindAddr = "127.0.0.1")
         : port(p), engine(eng), persistence(pers),
-          serverSocket(SOCK_INVALID), lastSeq(startSeq) {}
+          serverSocket(SOCK_INVALID), lastSeq(startSeq),
+          bindAddress(bindAddr) {}
 
-    void start() {
+    bool start() {
 #ifdef _WIN32
         WSADATA w; WSAStartup(MAKEWORD(2,2), &w);
 #endif
         serverSocket = socket(AF_INET, SOCK_STREAM, 0);
+        if (serverSocket == SOCK_INVALID) {
+            cerr << "[BackupServer] socket() failed\n";
+            return false;
+        }
         int opt = 1;
         setsockopt(serverSocket, SOL_SOCKET, SO_REUSEADDR,
                    (char*)&opt, sizeof(opt));
 
         sockaddr_in addr{};
-        addr.sin_family      = AF_INET;
-        addr.sin_addr.s_addr = INADDR_ANY;
-        addr.sin_port        = htons(port);
-        bind(serverSocket, (sockaddr*)&addr, sizeof(addr));
-        listen(serverSocket, 5);
+        addr.sin_family = AF_INET;
+        addr.sin_port   = htons(port);
+        // Loopback by default, same as the primary. --bind changes it.
+        if (inet_pton(AF_INET, bindAddress.c_str(), &addr.sin_addr) != 1) {
+            cerr << "[BackupServer] Bad bind address: "
+                 << bindAddress << "\n";
+            CLOSE_SOCKET(serverSocket);
+            return false;
+        }
+        // Check bind and listen. Ignoring a failed bind used to
+        // leave a process that printed "listening" on a port it
+        // did not own, while the real backup answered instead.
+        if (bind(serverSocket, (sockaddr*)&addr, sizeof(addr)) == SOCK_ERR) {
+            cerr << "[BackupServer] bind() failed on "
+                 << bindAddress << ":" << port
+                 << " — is another process already using it?\n";
+            CLOSE_SOCKET(serverSocket);
+            return false;
+        }
+        if (listen(serverSocket, 5) == SOCK_ERR) {
+            cerr << "[BackupServer] listen() failed on port " << port << "\n";
+            CLOSE_SOCKET(serverSocket);
+            return false;
+        }
 
         cout << "\n";
         cout << "╔══════════════════════════════════════════╗\n";
@@ -388,6 +464,7 @@ public:
 #ifdef _WIN32
         WSACleanup();
 #endif
+        return true;
     }
 };
 
@@ -399,17 +476,28 @@ int main(int argc, char* argv[]) {
     signal(SIGPIPE, SIG_IGN);
 #endif
     int port = 9002;
-    if (argc >= 2) port = stoi(argv[1]);
-
+    string bindAddress = "127.0.0.1";
+    bool portGiven = false;
+    for (int i = 1; i < argc; ++i) {
+        string arg = argv[i];
+        if (arg == "--bind" && i + 1 < argc) {
+            bindAddress = argv[++i];
+        } else if (!portGiven && parsePort(arg, port, false)) {
+            portGiven = true;
+        } else {
+            cerr << "Usage: " << argv[0]
+                 << " [port] [--bind <addr>]\n";
+            return 1;
+        }
+    }
     string logFile = "kv_backup_" + to_string(port) + ".log";
 
     LRUStorageEngine   engine(50);
     PersistenceManager persistence(logFile);
 
     long long startSeq = persistence.replay(engine);
+    if (startSeq < 0) return 1;
 
-    BackupServer server(port, engine, persistence, startSeq);
-    server.start();
-
-    return 0;
+    BackupServer server(port, engine, persistence, startSeq, bindAddress);
+    return server.start() ? 0 : 1;
 }

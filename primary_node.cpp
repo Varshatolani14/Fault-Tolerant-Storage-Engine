@@ -89,6 +89,30 @@
 
 using namespace std;
 
+// A single command line may be at most this long. Without a limit,
+// a client that never sends a newline makes the server buffer
+// input in memory forever.
+static const size_t MAX_LINE = 8192;
+
+// Parse a port / small number without stoi() throwing at us.
+static bool parseNumber(const string& text, long long& out) {
+    try {
+        size_t used = 0;
+        out = stoll(text, &used);
+        return used == text.size();
+    } catch (...) {
+        return false;
+    }
+}
+
+static bool parsePort(const string& text, int& out, bool allowZero) {
+    long long value = 0;
+    if (!parseNumber(text, value)) return false;
+    if (value < (allowZero ? 0 : 1) || value > 65535) return false;
+    out = (int)value;
+    return true;
+}
+
 // Send every byte, not just whatever one send() accepts. A client
 // that has already left makes send() fail with EPIPE; on Linux it
 // also raises SIGPIPE, which kills the whole process by default.
@@ -216,12 +240,21 @@ public:
             bool hasSeq = !first.empty() &&
                           first.find_first_not_of("0123456789") == string::npos;
             if (hasSeq) {
-                seq = stoll(first);
+                if (!parseNumber(first, seq)) {
+                    cerr << "[WAL] Bad sequence number in "
+                         << logPath << ": " << line << "\n";
+                    return -1;
+                }
                 iss >> cmd;
             } else {
                 cmd = first;
             }
             iss >> key;
+            if ((cmd != "SET" && cmd != "DEL") || key.empty()) {
+                cerr << "[WAL] Bad line in " << logPath
+                     << ": " << line << "\n";
+                return -1;
+            }
 
             if (cmd == "SET") {
                 getline(iss, value);
@@ -252,7 +285,8 @@ public:
             bool hasSeq = !first.empty() &&
                           first.find_first_not_of("0123456789") == string::npos;
             if (hasSeq) {
-                long long seq = stoll(first);
+                long long seq = 0;
+                if (!parseNumber(first, seq)) continue;
                 if (seq > afterSeq) {
                     // rest of line after the sequence number
                     string rest;
@@ -709,6 +743,7 @@ private:
     atomic<long long>      seq;   // monotonically increasing write counter
     mutex                  writeMtx;
     int                    minHealthyBackups;
+    string                 bindAddress;
 
     string handleCommand(const string& raw) {
         istringstream iss(raw);
@@ -809,7 +844,18 @@ private:
             leftover += string(buffer, n);
 
             size_t pos;
+            if ((pos = leftover.find('\n')) == string::npos &&
+                leftover.size() > MAX_LINE) {
+                cerr << "[Thread-" << id << "] Line too long, closing.\n";
+                CLOSE_SOCKET(clientSock);
+                return;
+            }
             while ((pos = leftover.find('\n')) != string::npos) {
+                if (pos > MAX_LINE) {
+                    cerr << "[Thread-" << id << "] Line too long, closing.\n";
+                    CLOSE_SOCKET(clientSock);
+                    return;
+                }
                 string line = leftover.substr(0, pos);
                 leftover.erase(0, pos+1);
                 if (!line.empty() && line.back()=='\r') line.pop_back();
@@ -829,38 +875,52 @@ private:
 public:
     PrimaryServer(int p, LRUStorageEngine& eng,
                   PersistenceManager& pers, ReplicationManager& repl,
-                  long long startSeq, int minHealthy = 1)
+                  long long startSeq, int minHealthy = 1,
+                  const string& bindAddr = "127.0.0.1")
         : port(p), engine(eng), persistence(pers),
           replication(repl), serverSocket(SOCK_INVALID),
-          seq(startSeq), minHealthyBackups(minHealthy) {}
+          seq(startSeq), minHealthyBackups(minHealthy),
+          bindAddress(bindAddr) {}
 
     // Exposes the live write counter so ReplicationManager's Health
     // Monitor can compare a recovering backup's lastSeq against it.
     atomic<long long>& sequenceRef() { return seq; }
     mutex& writeMutexRef() { return writeMtx; }
 
-    void start() {
+    bool start() {
 #ifdef _WIN32
         WSADATA w; WSAStartup(MAKEWORD(2,2), &w);
 #endif
         serverSocket = socket(AF_INET, SOCK_STREAM, 0);
+        if (serverSocket == SOCK_INVALID) {
+            cerr << "[PrimaryServer] socket() failed\n";
+            return false;
+        }
         int opt = 1;
         setsockopt(serverSocket, SOL_SOCKET, SO_REUSEADDR,
                    (char*)&opt, sizeof(opt));
 
         sockaddr_in addr{};
-        addr.sin_family      = AF_INET;
-        addr.sin_addr.s_addr = INADDR_ANY;
-        addr.sin_port        = htons(port);
+        addr.sin_family = AF_INET;
+        addr.sin_port   = htons(port);
+        // Loopback by default: anyone on the network being able to
+        // write is not a feature. --bind changes it on purpose.
+        if (inet_pton(AF_INET, bindAddress.c_str(), &addr.sin_addr) != 1) {
+            cerr << "[PrimaryServer] Bad bind address: "
+                 << bindAddress << "\n";
+            CLOSE_SOCKET(serverSocket);
+            return false;
+        }
 
         if (bind(serverSocket, (sockaddr*)&addr, sizeof(addr)) == SOCK_ERR) {
-            cerr << "[PrimaryServer] bind() failed on port " << port
+            cerr << "[PrimaryServer] bind() failed on "
+                 << bindAddress << ":" << port
                  << " — is another process already using it?\n";
             CLOSE_SOCKET(serverSocket);
 #ifdef _WIN32
             WSACleanup();
 #endif
-            return;
+            return false;
         }
 
         if (listen(serverSocket, 10) == SOCK_ERR) {
@@ -869,7 +929,7 @@ public:
 #ifdef _WIN32
             WSACleanup();
 #endif
-            return;
+            return false;
         }
 
         cout << "\n";
@@ -893,6 +953,7 @@ public:
 #ifdef _WIN32
         WSACleanup();
 #endif
+        return true;
     }
 };
 
@@ -906,20 +967,30 @@ int main(int argc, char* argv[]) {
     if (argc < 4) {
         cerr << "Usage: " << argv[0]
              << " <primaryPort> <backup1Port> <backup2Port>"
-             << " [--min-healthy-backups <n>]\n";
+             << " [--min-healthy-backups <n>] [--bind <addr>]\n";
         return 1;
     }
 
-    int primaryPort = stoi(argv[1]);
-    int backupPort1 = stoi(argv[2]);
-    int backupPort2 = stoi(argv[3]);
+    int primaryPort = 0, backupPort1 = 0, backupPort2 = 0;
+    if (!parsePort(argv[1], primaryPort, false) ||
+        !parsePort(argv[2], backupPort1, true) ||
+        !parsePort(argv[3], backupPort2, true)) {
+        cerr << "Bad port number.\n";
+        return 1;
+    }
     int minHealthyBackups = 1;
+    string bindAddress = "127.0.0.1";
     for (int i = 4; i < argc; ++i) {
         string arg = argv[i];
-        if (arg == "--min-healthy-backups" && i + 1 < argc) {
-            minHealthyBackups = stoi(argv[++i]);
+        long long value = 0;
+        if (arg == "--min-healthy-backups" && i + 1 < argc &&
+            parseNumber(argv[i + 1], value) && value >= 0) {
+            minHealthyBackups = (int)value;
+            ++i;
+        } else if (arg == "--bind" && i + 1 < argc) {
+            bindAddress = argv[++i];
         } else {
-            cerr << "Unknown option: " << arg << "\n";
+            cerr << "Unknown or bad option: " << arg << "\n";
             return 1;
         }
     }
@@ -935,11 +1006,12 @@ int main(int argc, char* argv[]) {
 
     // Replay WAL and get last sequence number
     long long startSeq = persistence.replay(engine);
+    if (startSeq < 0) return 1;
 
     // Constructed early (before any I/O) so checkAndCatchUp() and the
     // Health Monitor can both share the one live sequence counter.
     PrimaryServer server(primaryPort, engine, persistence,
-                         replication, startSeq, minHealthyBackups);
+                         replication, startSeq, minHealthyBackups, bindAddress);
 
     // Check backups and send any missing entries (catch-up)
     cout << "\n[Startup] Checking backups and catching up...\n";
@@ -951,7 +1023,5 @@ int main(int argc, char* argv[]) {
     replication.startHealthMonitor(persistence, server.sequenceRef(),
                                    &server.writeMutexRef());
 
-    server.start();
-
-    return 0;
+    return server.start() ? 0 : 1;
 }
