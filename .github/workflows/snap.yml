@@ -20,7 +20,8 @@ jobs:
         id: build-v1
 
       - name: Bump version for the refresh test
-        run: sed -i 's/^version: "1.0"$/version: "1.1"/' snap/snapcraft.yaml
+        run: |
+          sed -i 's/^version: "1.0"$/version: "1.1"/' snap/snapcraft.yaml
 
       - name: Build snap version 1.1
         uses: snapcore/action-build@v1
