@@ -12,5 +12,5 @@ backup2_port="$(snapctl get backup2-port)"
 # Logs live in $SNAP_COMMON so they survive refresh and revert.
 # See docs/snap.md for why.
 mkdir -p "$SNAP_COMMON/data"
-exec "$SNAP/bin/primary_node" "$primary_port" "$backup1_port" \
+exec "$SNAP/usr/local/bin/primary_node" "$primary_port" "$backup1_port" \
     "$backup2_port" --bind 127.0.0.1 --data-dir "$SNAP_COMMON/data"
